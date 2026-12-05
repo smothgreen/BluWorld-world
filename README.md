@@ -1,0 +1,35 @@
+# BluWorld world pipeline (national generic map)
+
+Cloud-side bake of BluWorld map tiles for anywhere in the US, from open data, in the same frame as the Madison Unity pipeline.
+
+## Run a region
+```
+pip install pyarrow shapely rasterio numpy pillow
+B=<lon0,lat0,lon1,lat1>
+python3 -I pipeline/fetch_layer.py buildings building $B data/<region>-buildings.parquet id,names,sources,height,num_floors,min_height,subtype,class,roof_shape,roof_height,is_underground,has_parts,geometry,bbox
+python3 -I pipeline/fetch_layer.py transportation segment $B data/<region>-segments.parquet id,names,subtype,class,subclass,road_flags,width_rules,level_rules,geometry,bbox
+python3 -I pipeline/fetch_layer.py base water $B data/<region>-water.parquet id,names,subtype,class,is_intermittent,geometry,bbox
+python3 -I pipeline/fetch_layer.py base land_cover $B data/<region>-landcover.parquet id,subtype,geometry,bbox
+python3 -I pipeline/fetch_layer.py base land_use $B data/<region>-landuse.parquet id,names,subtype,class,surface,geometry,bbox
+# USGS 3DEP 1/3 arc-second tiles covering the region (named by NW corner): USGS_13_n44w090.tif ...
+curl -O https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n44w090/USGS_13_n44w090.tif
+python3 -I pipeline/q_county.py data/<region>.geojson          # boundary from Overture divisions (edit the name filter)
+BW_PROCS=4 python3 -I pipeline/bake.py <region> data/<region>.geojson data out/<region> --madison-registry madison-registry.csv
+python3 -I pipeline/render.py coverage out/<region> coverage.png
+```
+Overture release is pinned in `ov.py` (2026-11-18.0). Reads are anonymous S3 with bbox pushdown; nothing national is downloaded whole.
+
+## Files
+- `pipeline/ov.py`, `fetch_layer.py`, `q_county.py`: Overture readers (pyarrow; DuckDB extensions are blocked in the cloud sandbox).
+- `pipeline/bake.py`: z16 street tiles + z12 overview tiles + manifest. Deterministic.
+- `pipeline/decode.py`: reference decoder. `render.py`: top-down proof renders from decoded tiles.
+- `unity/`: `BwTile.cs` (decoder), `BwMeshKit.cs` (generic meshes, worker-thread safe), `BwEarcut.cs`, `BwWorldStreamer.cs` (MonoBehaviour), `BwVertexColorLit.shader`.
+- `test/`: `MeshDump.cs` (headless mesh build with the Unity code under mono) and `render3d.py` (offline preview, not a Unity capture).
+- `docs/TILE-FORMAT-BWT1.md`: format spec. `docs/INTEGRATION.md`: how to drop it into the ArtPass project.
+
+## Status (2026-12-05)
+- Dane County v1 baked: 16,837 street tiles + 86 overview tiles, 224,051 buildings, about 122 MB. Tiles are not in git (BluWorld project files: national-map/dane-tiles-v1.tar).
+- Unity code is compile-checked (mono with stubs, `test/UnityStub.cs`) and the decoder matches `pipeline/decode.py`. It has not run inside Unity yet.
+
+## Licences
+Map data © OpenStreetMap contributors and Overture Maps Foundation (ODbL 1.0); elevation USGS 3DEP (public domain). `unity/BwEarcut.cs` is a port of mapbox/earcut (ISC).

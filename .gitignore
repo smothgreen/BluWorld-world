@@ -1,0 +1,11 @@
+data/
+out/
+*.parquet
+*.tif
+*.bwt
+*.bwo
+*.tar
+*.exe
+*.dll
+__pycache__/
+madison-registry.csv
