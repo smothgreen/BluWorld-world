@@ -37,7 +37,7 @@ python3 -I test/state_map.py out/wi state.png 24
 ```
 
 ## Status (2026-12-05)
-- Wisconsin v1 baked: all 72 counties, 866,013 street tiles + 3,687 overview tiles, 3,786,538 buildings, 5.25 GB + 85 MB, about 45 minutes on 4 cores (most of it Overture fetches).
+- Wisconsin v1 baked: all 72 counties, 904,158 street tiles + 3,687 overview tiles, about 3.79 million buildings, 5.4 GB + 85 MB, about 45 minutes on 4 cores (most of it Overture fetches).
   Heights: Microsoft ML 74%, fallback by kind 24%, Esri 1.7%, OSM levels/height 0.2%, LiDAR 4,854 (Madison) + 173 (USGS).
 - Dane County v1 baked: 16,837 street tiles + 86 overview tiles, 224,051 buildings, about 122 MB. Tiles are not in git (BluWorld project files: national-map/dane-tiles-v1.tar).
 - Unity code is compile-checked (mono with stubs, `test/UnityStub.cs`) and the decoder matches `pipeline/decode.py`. It has not run inside Unity yet.
