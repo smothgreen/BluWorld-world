@@ -4,7 +4,7 @@ namespace UnityEngine {
   public class Object { public string name; public static void Destroy(Object o) {} }
   public class Component : Object { public GameObject gameObject; public Transform transform; public T GetComponent<T>() where T : Component { return null; } }
   public class Behaviour : Component {} public class MonoBehaviour : Behaviour {}
-  public class Transform : Component { public Vector3 position; public void SetParent(Transform p, bool w) {} }
+  public class Transform : Component { public Vector3 position, localPosition, localScale; public void SetParent(Transform p, bool w) {} }
   public class GameObject : Object { public Transform transform = new Transform(); public GameObject(string n) {} public T AddComponent<T>() where T : Component, new() { return new T(); } public T GetComponent<T>() where T : Component { return null; } }
   public class Camera : Behaviour { public static Camera main; }
   public class Shader : Object { public static Shader Find(string n) { return null; } }
@@ -14,6 +14,7 @@ namespace UnityEngine {
     public void RecalculateBounds() {} public void RecalculateNormals() {} }
   public class MeshFilter : Component { public Mesh sharedMesh; }
   public class MeshRenderer : Component { public Material[] sharedMaterials; public Rendering.ShadowCastingMode shadowCastingMode; }
+  public struct Vector2 { public float x, y; public Vector2(float a, float b) { x = a; y = b; } public float magnitude { get { return 0; } } }
   public struct Vector3 { public float x, y, z; public Vector3(float a, float b, float c) { x = a; y = b; z = c; }
     public static Vector3 operator +(Vector3 a, Vector3 b) { return a; } public static Vector3 operator -(Vector3 a, Vector3 b) { return a; } }
   public struct Vector4 { public float x, y, z, w; }

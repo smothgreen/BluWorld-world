@@ -35,6 +35,13 @@ namespace BluWorld.World
         [Header("Look")]
         public Material groundMat, wallMat, roofMat, roadMat, waterMat, treeMat;
         public bool drawTrees = true;
+        [Header("Floating origin (off inside Madison; needed state-wide)")]
+        [Tooltip("When the target is farther than this from the world origin (metres), re-anchor the world frame on it. 0 = off.")]
+        public float floatingOriginDistance = 0f;
+        /// Raised after a re-anchor with the exact old->new world mapping; move anything not parented to this streamer with it.
+        public event Action<Func<Vector3, Vector3>> OriginShifted;
+        public double OriginLon { get { return world.Lon0; } }
+        public double OriginLat { get { return world.Lat0; } }
 
         BwFrame world;
         readonly Dictionary<long, Entry> live = new Dictionary<long, Entry>();
@@ -45,7 +52,7 @@ namespace BluWorld.World
         public int LoadedOverview { get; private set; }
         public float LastCommitMs { get; private set; }
 
-        class Entry { public int z, x, y; public GameObject go; public bool pending; public Matrix4x4[][] trees; }
+        class Entry { public int z, x, y; public GameObject go; public bool pending; public Matrix4x4[][] trees; public List<V3> treePos; public List<float> treeScale; }
         class Built { public long key; public int z, x, y; public BwMeshData mesh; public string error; }
 
         static long Key(int z, int x, int y) { return ((long)z << 56) | ((long)x << 28) | (long)y; }
@@ -73,6 +80,7 @@ namespace BluWorld.World
         void Update()
         {
             if (target == null) return;
+            if (floatingOriginDistance > 0 && new Vector2(target.position.x, target.position.z).magnitude > floatingOriginDistance) Reanchor();
             Vector3 p = target.position;
             double lon, lat; world.ToLonLat(p.x, p.z, out lon, out lat);
             var want = new HashSet<long>();
@@ -99,7 +107,7 @@ namespace BluWorld.World
                 e.pending = false;
                 if (b.error != null) { Debug.LogWarning("[BwWorld] tile " + b.z + "/" + b.x + "/" + b.y + ": " + b.error); continue; }
                 if (b.mesh == null) continue;                   // tile not baked (outside the region)
-                e.go = Commit(b); e.trees = TreeBatches(b.mesh); commits++;
+                e.go = Commit(b); e.treePos = b.mesh.TreePos; e.treeScale = b.mesh.TreeScale; e.trees = TreeBatches(e.treePos, e.treeScale); commits++;
             }
             if (commits > 0) LastCommitMs = (float)sw.Elapsed.TotalMilliseconds;
             int s = 0, o = 0; foreach (var e in live.Values) if (e.go != null) { if (e.z == 16) s++; else o++; }
@@ -178,16 +186,43 @@ namespace BluWorld.World
 
         static void DestroyMeshes(GameObject go) { var mf = go.GetComponent<MeshFilter>(); if (mf != null && mf.sharedMesh != null) Destroy(mf.sharedMesh); }
 
-        Matrix4x4[][] TreeBatches(BwMeshData m)
+        // Re-anchor the world frame on the target. The frame is linear in lon/lat, so old -> new is exact:
+        // new = S * old + T with S = (EMn/EMo, 1, NMn/NMo). Tiles get that scale and offset on their transforms (no rebuild),
+        // trees are re-placed, and listeners move everything else.
+        void Reanchor()
         {
-            int n = m.TreePos.Count; if (n == 0) return null;
+            double lon, lat; world.ToLonLat(target.position.x, target.position.z, out lon, out lat);
+            var nw = BwFrame.At(lon, lat, world.H0); var ow = world;
+            float sx = (float)(nw.EM / ow.EM), sz = (float)(nw.NM / ow.NM);
+            float tx = (float)((ow.Lon0 - nw.Lon0) * nw.EM), tz = (float)((ow.Lat0 - nw.Lat0) * nw.NM);
+            Func<Vector3, Vector3> map = v => new Vector3(v.x * sx + tx, v.y, v.z * sz + tz);
+            world = nw;
+            foreach (var e in live.Values)
+            {
+                if (e.go != null) { var tr = e.go.transform; tr.localPosition = map(tr.localPosition); var ls = tr.localScale; tr.localScale = new Vector3(ls.x * sx, ls.y, ls.z * sz); }
+                if (e.treePos != null)
+                {
+                    for (int i = 0; i < e.treePos.Count; i++) { var q = map(new Vector3(e.treePos[i].x, e.treePos[i].y, e.treePos[i].z)); e.treePos[i] = new V3(q.x, q.y, q.z); }
+                    e.trees = TreeBatches(e.treePos, e.treeScale);
+                }
+            }
+            target.position = map(target.position);
+            // tiles still building use the old frame: drop them so they rebuild in the new one
+            var stale = new List<long>(); foreach (var kv in live) if (kv.Value.pending) stale.Add(kv.Key);
+            foreach (var k in stale) live.Remove(k);
+            if (OriginShifted != null) OriginShifted(map);
+        }
+
+        Matrix4x4[][] TreeBatches(List<V3> pos, List<float> scale)
+        {
+            int n = pos.Count; if (n == 0) return null;
             var batches = new List<Matrix4x4[]>();
             for (int i = 0; i < n; i += 1023)
             {
                 int k = Math.Min(1023, n - i); var a = new Matrix4x4[k];
                 for (int j = 0; j < k; j++)
                 {
-                    var p = m.TreePos[i + j]; float s = m.TreeScale[i + j];
+                    var p = pos[i + j]; float s = scale[i + j];
                     a[j] = Matrix4x4.TRS(new Vector3(p.x, p.y, p.z), Quaternion.Euler(0, (i + j) * 47 % 360, 0), new Vector3(s, s, s));
                 }
                 batches.Add(a);

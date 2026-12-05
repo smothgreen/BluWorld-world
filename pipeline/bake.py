@@ -90,8 +90,9 @@ def load(region, boundary, data, registry):
     x0, y0, x1, y1 = B.bounds; pad = 0.02; bb = (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
     res = 1 / 10800; W = int(round((bb[2] - bb[0]) / res)) + 1; H = int(round((bb[3] - bb[1]) / res)) + 1
     dem = np.full((H, W), np.nan, np.float32)
-    for f in sorted(glob.glob(os.path.join(data, 'USGS_13_*.tif'))):
+    for f in sorted(glob.glob(os.path.join(os.environ.get('BW_DEM_DIR', data), 'USGS_13_*.tif'))):
         with rasterio.open(f) as d:
+            if d.bounds.right < bb[0] or d.bounds.left > bb[2] or d.bounds.top < bb[1] or d.bounds.bottom > bb[3]: continue
             win = rasterio.windows.from_bounds(*bb, transform=d.transform).round_offsets().round_lengths()
             a = d.read(1, window=win, boundless=True, fill_value=d.nodata).astype(np.float32); a[a <= -1e5] = np.nan
             wt = d.window_transform(win)
@@ -162,12 +163,15 @@ def load(region, boundary, data, registry):
         if g.geom_type in ('Polygon', 'MultiPolygon'): wpoly.append((g, kind))
         elif g.geom_type in ('LineString', 'MultiLineString') and not r['is_intermittent']:
             wline.append((g, {'river': 12.0, 'canal': 6.0}.get(r['subtype'], 3.0)))
+    rbb = (B.bounds[0] - 0.02, B.bounds[1] - 0.02, B.bounds[2] + 0.02, B.bounds[3] + 0.02)
+    wpoly = split_big(wpoly, rbb)
     G['wpoly'] = wpoly; G['wpoly_tree'] = STRtree([x[0] for x in wpoly]); G['wline'] = wline; G['wline_tree'] = STRtree([x[0] for x in wline])
     # land cover + land use
     lc = [(shapely.from_wkb(r['geometry']), LANDCOVER.get(r['subtype'])) for r in pq.read_table(os.path.join(data, f'{region}-landcover.parquet')).to_pylist()]
     lc = [x for x in lc if x[1]]
     lu = [(shapely.from_wkb(r['geometry']), landuse_class(r['subtype'], r['class'])) for r in pq.read_table(os.path.join(data, f'{region}-landuse.parquet')).to_pylist()]
     lu = [x for x in lu if x[1] and x[0].geom_type in ('Polygon', 'MultiPolygon')]
+    lc = split_big(lc, rbb); lu = split_big(lu, rbb)
     G['lc'] = lc; G['lc_tree'] = STRtree([x[0] for x in lc]); G['lu'] = lu; G['lu_tree'] = STRtree([x[0] for x in lu])
     print('roads', len(roads), 'water', len(wpoly), len(wline), 'landcover', len(lc), 'landuse', len(lu), round(time.time() - t, 1), 's', flush=True)
     # tile assignment
@@ -183,6 +187,22 @@ def load(region, boundary, data, registry):
             if Bb.intersects(box(*tile_bounds(x, y, Z))): tiles.append((x, y))
     G['tiles'] = tiles
     print('z16 tiles', len(tiles), flush=True)
+
+def split_big(items, bb, maxv=1500, cell=0.02):
+    """Cut polygons with many vertices into grid pieces inside the region bbox, so per-tile clipping stays cheap
+    (Great Lakes and large land-cover polygons have 10^5+ vertices)."""
+    out = []
+    for g, v in items:
+        if g.geom_type not in ('Polygon', 'MultiPolygon') or shapely.get_num_coordinates(g) <= maxv: out.append((g, v)); continue
+        x0, y0, x1, y1 = g.bounds; x0, y0, x1, y1 = max(x0, bb[0]), max(y0, bb[1]), min(x1, bb[2]), min(y1, bb[3])
+        if x0 >= x1 or y0 >= y1: continue
+        gx = np.arange(math.floor(x0 / cell) * cell, x1, cell); gy = np.arange(math.floor(y0 / cell) * cell, y1, cell)
+        for a in gx:
+            for b in gy:
+                piece = shapely.clip_by_rect(g, a, b, a + cell, b + cell)
+                for p_ in polys_of(piece):
+                    if not p_.is_empty and p_.area > 0: out.append((p_, v))
+    return out
 
 def dem_at(lon, lat):
     """Bilinear sample of the DEM mosaic; lon/lat arrays."""
@@ -233,17 +253,38 @@ def write_polys(w, polys, lon0, lat0, EM, NM, extra):
 
 # ---------------- tile builders ----------------
 def landcover_grid(tb, n):
+    """Rasterise land cover, then land use (largest first, so smaller polygons win), then water, clipped to the tile."""
+    from PIL import Image, ImageDraw
     lon0, lat0, lon1, lat1 = tb
     xs = lon0 + (np.arange(n) + 0.5) / n * (lon1 - lon0); ys = lat1 - (np.arange(n) + 0.5) / n * (lat1 - lat0)
-    X, Y = np.meshgrid(xs, ys); pts = shapely.points(X.ravel(), Y.ravel())
-    grid = np.zeros(n * n, np.uint8)
-    for tree, items, prio in ((G['lc_tree'], G['lc'], 0), (G['lu_tree'], G['lu'], 1), (G['wpoly_tree'], G['wpoly'], 2)):
-        pi, gi = tree.query(pts, predicate='within')
-        if prio == 1:   # smaller land-use polygons win over larger ones
-            order = np.argsort([-items[j][0].area for j in gi], kind='stable'); pi, gi = pi[order], gi[order]
-        for p_, g_ in zip(pi, gi):
-            grid[p_] = LCC['water'] if prio == 2 and items[g_][1] == 1 else (LCC[items[g_][1]] if prio < 2 else grid[p_])
-    return grid.reshape(n, n), xs, ys
+    img = Image.new('L', (n, n), 0); d = ImageDraw.Draw(img); tbox = box(*tb)
+    sx = n / (lon1 - lon0); sy = n / (lat1 - lat0)
+    def px(coords): return [((x - lon0) * sx - 0.5 + 0.5, (lat1 - y) * sy - 0.5 + 0.5) for x, y in coords]
+    def draw(g, val):
+        for p in polys_of(shapely.clip_by_rect(g, *tb)):
+            if len(p.exterior.coords) < 3: continue
+            d.polygon(px(p.exterior.coords), fill=val)
+            for h in p.interiors:
+                if len(h.coords) >= 3: d.polygon(px(h.coords), fill=None)   # holes handled below
+    def layer(tree, items, val_of, order_key=None):
+        idx = list(tree.query(tbox))
+        if order_key: idx.sort(key=order_key)
+        for j in idx:
+            v = val_of(items[j])
+            if v is None: continue
+            g = items[j][0]
+            for p in polys_of(shapely.clip_by_rect(g, *tb)):
+                if len(p.exterior.coords) < 3: continue
+                if p.interiors:   # draw into a mask so holes keep what was under them
+                    m = Image.new('1', (n, n), 0); md = ImageDraw.Draw(m); md.polygon(px(p.exterior.coords), fill=1)
+                    for h in p.interiors:
+                        if len(h.coords) >= 3: md.polygon(px(h.coords), fill=0)
+                    img.paste(v, mask=m)
+                else: d.polygon(px(p.exterior.coords), fill=v)
+    layer(G['lc_tree'], G['lc'], lambda it: LCC[it[1]])
+    layer(G['lu_tree'], G['lu'], lambda it: LCC[it[1]], order_key=lambda j: -G['lu'][j][0].area)
+    layer(G['wpoly_tree'], G['wpoly'], lambda it: LCC['water'] if it[1] == 1 else None)
+    return np.asarray(img, np.uint8).copy(), xs, ys
 
 def heightmap(tb, n):
     lon0, lat0, lon1, lat1 = tb
@@ -255,31 +296,29 @@ def heightmap(tb, n):
     q = np.round((h - hmin) / 0.05).clip(0, 65535).astype('<u2')
     return hmin, q
 
-def tile_trees(tb, lc, lcxs, lcys, bgeoms, lon0, lat0, EM, NM, x, y):
-    """Deterministic tree points: jittered per land-cover cell, density by class, kept off buildings, roads and water."""
-    DENS = {LCC['forest']: 2.2, LCC['park']: 0.35, LCC['lawn']: 0.3, LCC['wetland']: 0.25, LCC['shrub']: 0.4, LCC['golf']: 0.15,
-            LCC['farmyard']: 0.2}
-    n = lc.shape[0]; dx = (tb[2] - tb[0]) / n; dy = (tb[3] - tb[1]) / n; cand = []
-    for j in range(n):
-        for i in range(n):
-            d = DENS.get(int(lc[j, i]), 0.0)
-            k = int(d) + (1 if hrand('n', x, y, i, j) < d - int(d) else 0)
-            for m in range(k):
-                cand.append((lcxs[i] + (hrand('x', x, y, i, j, m) - 0.5) * dx, lcys[j] + (hrand('y', x, y, i, j, m) - 0.5) * dy, hrand('s', x, y, i, j, m)))
-    if not cand: return []
-    P = shapely.points([c[0] for c in cand], [c[1] for c in cand]); bad = np.zeros(len(cand), bool)
+def tile_trees(tb, lc, lcx, lcys, bgeoms, lon0, lat0, EM, NM, x, y):
+    """Deterministic tree points (numpy RNG seeded by the tile): jittered per land-cover cell, density by class,
+    kept off buildings, roads and water. Forest density is capped; the device can thicken canopy visually."""
+    dens = np.zeros(256, np.float32)
+    for k, v in {LCC['forest']: 0.9, LCC['park']: 0.35, LCC['lawn']: 0.3, LCC['wetland']: 0.2, LCC['shrub']: 0.3, LCC['golf']: 0.15,
+                 LCC['farmyard']: 0.2}.items(): dens[k] = v
+    rng = np.random.default_rng([Z, x, y]); n = lc.shape[0]
+    d = dens[lc]; k = np.floor(d).astype(int) + (rng.random(d.shape) < (d - np.floor(d)))
+    jj, ii = np.nonzero(k)
+    if len(jj) == 0: return []
+    reps = k[jj, ii]; jj = np.repeat(jj, reps); ii = np.repeat(ii, reps)
+    dx = (tb[2] - tb[0]) / n; dy = (tb[3] - tb[1]) / n
+    lon = lcx[ii] + (rng.random(len(ii)) - 0.5) * dx; lat = lcys[jj] + (rng.random(len(jj)) - 0.5) * dy; size = rng.random(len(ii))
+    P = shapely.points(lon, lat); bad = np.zeros(len(lon), bool)
     if bgeoms:
         bi, _ = STRtree(bgeoms).query(P, predicate='within'); bad[bi] = True
-    rb = 0.00005   # ~4-5 m keep-out around road centrelines
-    ri, rj = G['road_tree'].query(P, predicate='dwithin', distance=rb)
-    for a, b_ in zip(ri, rj):
-        if G['roads'][b_][1] < 10 or G['roads'][b_][1] == RAIL: bad[a] = True
+    ri, rj = G['road_tree'].query(P, predicate='dwithin', distance=0.00005)
+    if len(ri):
+        codes = np.array([G['roads'][j][1] for j in rj]); m = (codes < 10) | (codes == RAIL); bad[ri[m]] = True
     wi, _ = G['wpoly_tree'].query(P, predicate='within'); bad[wi] = True
-    out = []
-    for c, b_ in zip(cand, bad):
-        if b_: continue
-        e = int(round((c[0] - lon0) * EM / Q)); nn = int(round((c[1] - lat0) * NM / Q)); out.append((e, nn, int(c[2] * 255)))
-    return out
+    ok = ~bad
+    e = np.round((lon[ok] - lon0) * EM / Q).astype(int); nn = np.round((lat[ok] - lat0) * NM / Q).astype(int); s_ = (size[ok] * 255).astype(int)
+    return list(zip(e.tolist(), nn.tolist(), s_.tolist()))
 
 def build_tile(xy):
     x, y = xy; tb = tile_bounds(x, y, Z); lon0, lat0 = (tb[0] + tb[2]) / 2, (tb[1] + tb[3]) / 2; EM, NM = frame(lat0)
@@ -384,8 +423,12 @@ def main():
     a = sys.argv[1:]; region, boundary, data, out = a[:4]
     registry = a[a.index('--madison-registry') + 1] if '--madison-registry' in a else None
     only = [tuple(map(int, s.split(','))) for s in a[a.index('--only') + 1].split(';')] if '--only' in a else None
+    skip_existing = '--skip-existing' in a; no_overview = '--no-overview' in a
     load(region, boundary, data, registry)
     tiles = only or G['tiles']; t = time.time()
+    if skip_existing:
+        n0 = len(tiles); tiles = [xy for xy in tiles if not os.path.exists(os.path.join(out, str(Z), str(xy[0]), f'{xy[1]}.bwt'))]
+        print('skip existing', n0 - len(tiles), 'of', n0, flush=True)
     man = dict(format='BWT1', version=VERSION, region=region, z=Z, overviewZ=ZO, built=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                sources=json.load(open(os.path.join(data, 'SOURCES.json'))) if os.path.exists(os.path.join(data, 'SOURCES.json')) else {},
                tiles=[], overview=[])
@@ -393,13 +436,14 @@ def main():
     with Pool(int(os.environ.get('BW_PROCS', os.cpu_count()))) as pool:
         for k, ((x, y), comp, rawn, st) in enumerate(pool.imap_unordered(build_tile, tiles, chunksize=8)):
             d = os.path.join(out, str(Z), str(x)); os.makedirs(d, exist_ok=True)
-            open(os.path.join(d, f'{y}.bwt'), 'wb').write(comp)
+            fp = os.path.join(d, f'{y}.bwt'); tmp = fp + f'.{os.getpid()}.tmp'
+            open(tmp, 'wb').write(comp); os.replace(tmp, fp)
             man['tiles'].append([x, y, len(comp), hashlib.sha256(comp).hexdigest()[:16], st['b']])
             for kk in ('b', 'r', 'wp', 'wl', 't'): tot[kk] += st[kk]
             for h in st['hs']: hsc[h] = hsc.get(h, 0) + 1
             tot['bytes'] += len(comp); tot['raw'] += rawn
             if k % 1000 == 0: print(k, '/', len(tiles), round(time.time() - t, 1), 's', flush=True)
-        if not only:
+        if not only and not no_overview:
             ov = sorted({(x >> (Z - ZO), y >> (Z - ZO)) for x, y in tiles})
             for (x, y), comp, rawn in pool.imap_unordered(build_overview, ov):
                 d = os.path.join(out, str(ZO), str(x)); os.makedirs(d, exist_ok=True)
@@ -407,7 +451,7 @@ def main():
                 man['overview'].append([x, y, len(comp), hashlib.sha256(comp).hexdigest()[:16]]); tot['bytes_overview'] = tot.get('bytes_overview', 0) + len(comp)
     man['tiles'].sort(); man['overview'].sort(); man['totals'] = tot; man['heightSources'] = hsc
     man['bakeSeconds'] = round(time.time() - t, 1)
-    json.dump(man, open(os.path.join(out, 'manifest.json'), 'w'), separators=(',', ':'))
+    json.dump(man, open(os.path.join(out, f'manifest-{region}.json' if no_overview else 'manifest.json'), 'w'), separators=(',', ':'))
     print(json.dumps(dict(totals=tot, heightSources=hsc, seconds=man['bakeSeconds'])), flush=True)
 
 if __name__ == '__main__':

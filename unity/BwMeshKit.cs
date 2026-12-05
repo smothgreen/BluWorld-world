@@ -52,7 +52,7 @@ namespace BluWorld.World
         {
             var m = new BwMeshData(); var x = TileXf(t, world);
             if (t.Magic == "BWO1") { BuildOverview(t, x, m); return m; }
-            Terrain(t, x, m, t.HmN);
+            Terrain(t, x, m, 1);
             foreach (var w in t.Water) WaterPoly(t, x, m, w);
             foreach (var wl in t.WaterLines) Ribbon(t, x, m, wl.Pts, Math.Max(wl.Width, 2f), 0.05f, new C4(54, 104, 170), BwMeshData.Water, false);
             var order = new List<BwRoad>(t.Roads); order.Sort((a, b) => b.Code.CompareTo(a.Code));   // paths first, motorways on top
@@ -72,14 +72,14 @@ namespace BluWorld.World
         }
 
         // ---------------- terrain ----------------
-        static void Terrain(BwTile t, Xf x, BwMeshData m, int n)
+        static void Terrain(BwTile t, Xf x, BwMeshData m, int stride)
         {
-            int start = m.V.Count;
+            int start = m.V.Count; int N = t.HmN; int n = (N - 1) / stride + 1;   // stride 2 on a 129 grid -> 65x65
             for (int r = 0; r < n; r++)
                 for (int c = 0; c < n; c++)
                 {
                     float e = (c / (float)(n - 1) - 0.5f) * t.WidthM, nn = (0.5f - r / (float)(n - 1)) * t.HeightM;
-                    m.Add(x.P(e, nn, t.Height[r * n + c]), LandColors[Math.Min(t.LandCoverAt(e, nn), (byte)(LandColors.Length - 1))]);
+                    m.Add(x.P(e, nn, t.Height[r * stride * N + c * stride]), LandColors[Math.Min(t.LandCoverAt(e, nn), (byte)(LandColors.Length - 1))]);
                 }
             for (int r = 0; r < n - 1; r++)
                 for (int c = 0; c < n - 1; c++)
@@ -258,9 +258,10 @@ namespace BluWorld.World
         }
 
         // ---------------- overview (z12) ----------------
+        public static int OverviewTerrainStride = 2;
         static void BuildOverview(BwTile t, Xf x, BwMeshData m)
         {
-            Terrain(t, x, m, t.HmN);
+            Terrain(t, x, m, OverviewTerrainStride);
             foreach (var w in t.Water) WaterPoly(t, x, m, w);
             foreach (var r in t.Roads) Ribbon(t, x, m, r.Pts, Math.Max(r.Width * 2.5f, 12f), 0.5f, new C4(92, 96, 104), BwMeshData.Roads, false);
             int n = t.LcN; float cw = t.WidthM / n, ch = t.HeightM / n;
