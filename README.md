@@ -37,6 +37,10 @@ python3 -I pipeline/overview_from_tiles.py out/wi 4                # z12 overvie
 python3 -I test/state_map.py out/wi state.png 24
 ```
 
+## Status (2026-12-06)
+- Format BWT2 (compact). Wisconsin: 904,548 street tiles, 3.84 million buildings, 0.97 GB (BWT1 was 5.4 GB). Minnesota: 1,237,732 street tiles, 3.35 million buildings, 1.24 GB. Dane County 27.5 MB; central Madison (about 180 km2) 3.0 MB.
+- Coverage per county: `registry/COVERAGE-wisconsin.md`, `registry/COVERAGE-minnesota.md`. Landmarks: `registry/STATUS.md`.
+
 ## Status (2026-12-05)
 - Wisconsin v1 baked: all 72 counties, 904,158 street tiles + 3,687 overview tiles, about 3.79 million buildings, 5.4 GB + 85 MB, about 45 minutes on 4 cores (most of it Overture fetches).
   Heights: Microsoft ML 74%, fallback by kind 24%, Esri 1.7%, OSM levels/height 0.2%, LiDAR 4,854 (Madison) + 173 (USGS).

@@ -12,6 +12,14 @@ from bake import W, frame, tile_bounds, VERSION, Z, ZO, polys_of, lines_of, RAIL
 from decode import decode
 S = 2 ** (Z - ZO)
 
+def to65(h):
+    """BWT2 tiles carry 49x49 heights; resample to the 65x65 lattice (edges stay exact, so neighbours still meet)."""
+    n = h.shape[0]
+    if n == 65: return h
+    xi = np.linspace(0, n - 1, 65); r0 = np.floor(xi).astype(int).clip(0, n - 2); f = (xi - r0).astype(np.float32)
+    a = h[r0][:, r0] * (1 - f)[None, :] + h[r0][:, r0 + 1] * f[None, :]; b = h[r0 + 1][:, r0] * (1 - f)[None, :] + h[r0 + 1][:, r0 + 1] * f[None, :]
+    return a * (1 - f)[:, None] + b * f[:, None]
+
 def build(args):
     out, x, y = args
     tb = tile_bounds(x, y, ZO); lon0, lat0 = (tb[0] + tb[2]) / 2, (tb[1] + tb[3]) / 2; EM, NM = frame(lat0)
@@ -22,11 +30,11 @@ def build(args):
         for j in range(S):
             cx, cy = x * S + i, y * S + j; p = os.path.join(out, str(Z), str(cx), f'{cy}.bwt')
             if not os.path.exists(p): continue
-            t = decode(p); got += 1; cEM, cNM = frame(t['lat0'])
-            H[j * 64:(j + 1) * 64 + 1, i * 64:(i + 1) * 64 + 1] = t['height']; LCm[j * 32:(j + 1) * 32, i * 32:(i + 1) * 32] = t['landcover']
+            t = decode(p, trees=False); got += 1; cEM, cNM = frame(t['lat0'])
+            H[j * 64:(j + 1) * 64 + 1, i * 64:(i + 1) * 64 + 1] = to65(t['height']); LCm[j * 32:(j + 1) * 32, i * 32:(i + 1) * 32] = t['landcover']
             def ll(a): return np.stack([t['lon0'] + a[:, 0] / cEM, t['lat0'] + a[:, 1] / cNM], 1)
             for b in t['buildings']:
-                r = b['rings'][0]; area = abs(np.dot(r[:, 0], np.roll(r[:, 1], 1)) - np.dot(r[:, 1], np.roll(r[:, 0], 1))) / 2
+                r = b['rings'][0].astype(np.float64); area = abs(np.dot(r[:, 0], np.roll(r[:, 1], 1)) - np.dot(r[:, 1], np.roll(r[:, 0], 1))) / 2
                 c = ll(r.mean(0, keepdims=True))[0]; ci = int((c[0] - tb[0]) / cw); cj = int((tb[3] - c[1]) / ch)
                 if 0 <= ci < n and 0 <= cj < n: hmax[cj, ci] = max(hmax[cj, ci], b['h']); cov[cj, ci] += area
             for rd in t['roads']:

@@ -41,6 +41,7 @@ namespace BluWorld.World
             var r = new BinaryReader(new MemoryStream(raw));
             var t = new BwTile();
             t.Magic = Encoding.ASCII.GetString(r.ReadBytes(4));
+            if (t.Magic == "BWT2") return DecodeV2(raw, t);
             if (t.Magic != "BWT1" && t.Magic != "BWO1") throw new InvalidDataException("not a BluWorld tile: " + t.Magic);
             t.Version = r.ReadUInt16(); t.Z = r.ReadByte(); r.ReadByte(); t.X = (int)r.ReadUInt32(); t.Y = (int)r.ReadUInt32();
             t.Lon0 = r.ReadDouble(); t.Lat0 = r.ReadDouble(); t.WidthM = r.ReadSingle(); t.HeightM = r.ReadSingle();
@@ -95,6 +96,67 @@ namespace BluWorld.World
             return t;
         }
 
+        // ---- BWT2: varints, deltas, terrain by planar prediction, no trees (ScatterTrees makes them), ids/names in .bwi ----
+        static ulong UV(byte[] b, ref int o) { ulong v = 0; int s = 0; while (true) { byte c = b[o++]; v |= (ulong)(c & 0x7f) << s; s += 7; if (c < 0x80) return v; } }
+        static long SV(byte[] b, ref int o) { ulong v = UV(b, ref o); return (long)(v >> 1) ^ -(long)(v & 1); }
+        static float[] Pts2(byte[] b, ref int o)
+        {
+            int n = (int)UV(b, ref o); var p = new float[n * 2]; long x = 0, y = 0;
+            for (int i = 0; i < n; i++) { x += SV(b, ref o); y += SV(b, ref o); p[2 * i] = x * 0.05f; p[2 * i + 1] = y * 0.05f; }
+            return p;
+        }
+        static BwTile DecodeV2(byte[] b, BwTile t)
+        {
+            int o = 4;
+            t.Version = BitConverter.ToUInt16(b, o); t.Z = b[o + 2]; t.X = (int)BitConverter.ToUInt32(b, o + 4); t.Y = (int)BitConverter.ToUInt32(b, o + 8);
+            t.Lon0 = BitConverter.ToDouble(b, o + 12); t.Lat0 = BitConverter.ToDouble(b, o + 20); t.WidthM = BitConverter.ToSingle(b, o + 28); t.HeightM = BitConverter.ToSingle(b, o + 32); o += 36;
+            int n = BitConverter.ToUInt16(b, o); float q = BitConverter.ToSingle(b, o + 2); int q00 = BitConverter.ToInt32(b, o + 6); o += 10;
+            var Qh = new long[n * n];
+            for (int i = 0; i < n * n; i++) Qh[i] = SV(b, ref o);
+            Qh[0] = q00;
+            for (int c = 1; c < n; c++) Qh[c] += Qh[c - 1];
+            for (int r = 1; r < n; r++)
+            {
+                Qh[r * n] += Qh[(r - 1) * n];
+                for (int c = 1; c < n; c++) Qh[r * n + c] += Qh[r * n + c - 1] + Qh[(r - 1) * n + c] - Qh[(r - 1) * n + c - 1];
+            }
+            t.HmN = n; t.Height = new float[n * n]; float mn = float.MaxValue;
+            for (int i = 0; i < n * n; i++) { t.Height[i] = (float)(Qh[i] * (double)q); if (t.Height[i] < mn) mn = t.Height[i]; }
+            t.HMin = mn;
+            t.LcN = BitConverter.ToUInt16(b, o); o += 2; t.LandCover = new byte[t.LcN * t.LcN]; Buffer.BlockCopy(b, o, t.LandCover, 0, t.LandCover.Length); o += t.LandCover.Length;
+            int nb = (int)UV(b, ref o);
+            for (int i = 0; i < nb; i++)
+            {
+                var bd = new BwBuilding();
+                long db = SV(b, ref o); bd.Height = UV(b, ref o) / 10f; bd.MinHeight = UV(b, ref o) / 10f;
+                bd.Base = (float)((q00 + db) * (double)q) - t.HMin;
+                bd.Kind = b[o]; bd.Roof = b[o + 1]; bd.HeightSource = b[o + 2]; bd.Tier = b[o + 3]; o += 4;
+                int rings = (int)UV(b, ref o); for (int k = 0; k < rings; k++) bd.Rings.Add(Pts2(b, ref o));
+                bd.Seed = (uint)(t.X * 73856093) ^ (uint)(t.Y * 19349663) ^ (uint)(i * 83492791); bd.Name = ""; t.Buildings.Add(bd);
+            }
+            int nr = (int)UV(b, ref o);
+            for (int i = 0; i < nr; i++) { var rd = new BwRoad { Code = b[o], Width = b[o + 1] / 2f, Bridge = b[o + 2] != 0, Name = "" }; o += 3; rd.Pts = Pts2(b, ref o); t.Roads.Add(rd); }
+            int nw = (int)UV(b, ref o);
+            for (int i = 0; i < nw; i++) { var w = new BwWater { Kind = b[o++] }; int rings = (int)UV(b, ref o); for (int k = 0; k < rings; k++) w.Rings.Add(Pts2(b, ref o)); t.Water.Add(w); }
+            int nl = (int)UV(b, ref o);
+            for (int i = 0; i < nl; i++) { var wl = new BwWaterLine { Width = b[o++] / 2f }; wl.Pts = Pts2(b, ref o); t.WaterLines.Add(wl); }
+            if (o != b.Length) throw new InvalidDataException("trailing bytes in BWT2 tile");
+            t.Trees = BwTrees.Scatter(t);
+            return t;
+        }
+
+        // Sidecar (.bwi): building GERS ids + names and road names; load only when something is tapped or labelled.
+        public void ApplySidecar(byte[] compressed)
+        {
+            byte[] b = Inflate(compressed); if (Encoding.ASCII.GetString(b, 0, 4) != "BWI2") throw new InvalidDataException("not a BWI2 sidecar");
+            int o = 4; int n = (int)UV(b, ref o);
+            for (int i = 0; i < n && i < Buildings.Count; i++) { var g = new byte[16]; Buffer.BlockCopy(b, o + 16 * i, g, 0, 16); Buildings[i].Id = new Guid(SwapGuid(g)); }
+            o += 16 * n;
+            for (int i = 0; i < n; i++) { int L = b[o++]; if (i < Buildings.Count) Buildings[i].Name = Encoding.UTF8.GetString(b, o, L); o += L; }
+            int nr = (int)UV(b, ref o);
+            for (int i = 0; i < nr; i++) { int L = b[o++]; if (i < Roads.Count) Roads[i].Name = Encoding.UTF8.GetString(b, o, L); o += L; }
+        }
+
         // Ground height at tile-local E,N (metres from centre), bilinear.
         public float GroundAt(float e, float n)
         {
@@ -147,6 +209,56 @@ namespace BluWorld.World
             lon = (lon0 + lon1) / 2; lat = (lat0 + lat1) / 2;
         }
         static double Lat(double yy, double n) { return Math.Atan(Math.Sinh(Math.PI * (1 - 2 * yy / n))) * 180 / Math.PI; }
+    }
+
+    // Deterministic tree placement shared with pipeline/decode.py scatter_trees: same densities and 32-bit hash.
+    public static class BwTrees
+    {
+        static readonly float[] Dens = Build();
+        static float[] Build() { var d = new float[256]; d[2] = 0.9f; d[10] = 0.35f; d[9] = 0.3f; d[6] = 0.2f; d[3] = 0.3f; d[13] = 0.15f; d[15] = 0.2f; return d; }
+        public static uint H32(params long[] k)
+        {
+            uint h = 2166136261;
+            foreach (var v in k) { h = (h ^ (uint)(v & 0xffffffff)) * 16777619; h ^= h >> 15; h *= 2246822519; h ^= h >> 13; }
+            return h;
+        }
+        static double U(params long[] k) { return H32(k) / 4294967296.0; }
+        static bool Inside(float px, float py, float[] r)
+        {
+            bool c = false; int n = r.Length / 2;
+            for (int i = 0, j = n - 1; i < n; j = i++)
+            {
+                float xi = r[2 * i], yi = r[2 * i + 1], xj = r[2 * j], yj = r[2 * j + 1];
+                if ((yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi) c = !c;
+            }
+            return c;
+        }
+        static float SegD2(float px, float py, float ax, float ay, float bx, float by)
+        {
+            float dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy; float t = L < 1e-9f ? 0 : Math.Max(0, Math.Min(1, ((px - ax) * dx + (py - ay) * dy) / L));
+            float ex = ax + dx * t - px, ey = ay + dy * t - py; return ex * ex + ey * ey;
+        }
+        public static BwTree[] Scatter(BwTile t)
+        {
+            var list = new List<BwTree>(); int n = t.LcN; float W = t.WidthM, H = t.HeightM;
+            var bb = new List<float[]>(); foreach (var b in t.Buildings) { var r = b.Rings[0]; float x0 = float.MaxValue, y0 = float.MaxValue, x1 = float.MinValue, y1 = float.MinValue; for (int i = 0; i < r.Length; i += 2) { x0 = Math.Min(x0, r[i]); x1 = Math.Max(x1, r[i]); y0 = Math.Min(y0, r[i + 1]); y1 = Math.Max(y1, r[i + 1]); } bb.Add(new[] { x0, y0, x1, y1 }); }
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < n; i++)
+                {
+                    float d = Dens[t.LandCover[j * n + i]]; if (d <= 0) continue;
+                    int k = (int)d + (U(t.X, t.Y, i, j, 0) < d - (int)d ? 1 : 0);
+                    for (int m = 0; m < k; m++)
+                    {
+                        float e = (float)(((i + U(t.X, t.Y, i, j, m + 1, 1)) / n - 0.5) * W), nn = (float)((0.5 - (j + U(t.X, t.Y, i, j, m + 1, 2)) / n) * H);
+                        bool bad = false;
+                        for (int q = 0; q < t.Buildings.Count && !bad; q++) { var a = bb[q]; if (e >= a[0] && e <= a[2] && nn >= a[1] && nn <= a[3] && Inside(e, nn, t.Buildings[q].Rings[0])) bad = true; }
+                        foreach (var r in t.Roads) { if (bad) break; if (r.Code >= 10 && r.Code != 20) continue; var p = r.Pts; for (int s = 0; s + 3 < p.Length; s += 2) if (SegD2(e, nn, p[s], p[s + 1], p[s + 2], p[s + 3]) < 20.25f) { bad = true; break; } }
+                        foreach (var w in t.Water) { if (bad) break; if (w.Kind == 1 && Inside(e, nn, w.Rings[0])) bad = true; }
+                        if (!bad) list.Add(new BwTree { E = e, N = nn, Size = (byte)(U(t.X, t.Y, i, j, m + 1, 3) * 255) });
+                    }
+                }
+            return list.ToArray();
+        }
     }
 
     // Local tangent frame identical to the Madison pipeline (madison_tile.py / citywide.py): E = dLon * EM, N = dLat * NM at the origin latitude.

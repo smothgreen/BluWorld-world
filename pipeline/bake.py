@@ -344,63 +344,89 @@ def tile_trees(tb, lc, lcx, lcys, bgeoms, lon0, lat0, EM, NM, x, y):
     e = np.round((lon[ok] - lon0) * EM / Q).astype(int); nn = np.round((lat[ok] - lat0) * NM / Q).astype(int); s_ = (size[ok] * 255).astype(int)
     return list(zip(e.tolist(), nn.tolist(), s_.tolist()))
 
+# ---------------- BWT2 encoding (compact: varints, deltas, no trees, ids/names in a sidecar) ----------------
+HM2 = 49; HQ2 = 0.1; GQ2 = 0.05
+def uv(out, v):
+    while v >= 0x80: out.append((v & 0x7f) | 0x80); v >>= 7
+    out.append(v)
+def sv(out, v): uv(out, (v << 1) ^ (v >> 63) if v < 0 else v << 1)
+def pts_v2(out, coords, lon0, lat0, EM, NM, closed):
+    a = np.asarray(coords, dtype=np.float64)
+    q = np.stack([np.round((a[:, 0] - lon0) * EM / GQ2), np.round((a[:, 1] - lat0) * NM / GQ2)], 1).astype(np.int64)
+    keep = np.ones(len(q), bool); keep[1:] = np.any(q[1:] != q[:-1], axis=1); q = q[keep]
+    if closed and len(q) > 1 and (q[0] == q[-1]).all(): q = q[:-1]
+    if len(q) < (3 if closed else 2): return False
+    uv(out, len(q)); px = py = 0
+    for X, Y in q.tolist(): sv(out, X - px); sv(out, Y - py); px, py = X, Y
+    return True
+def rings_v2(out, p, lon0, lat0, EM, NM):
+    tmp = bytearray(); n = 0
+    for r in [p.exterior] + list(p.interiors):
+        if pts_v2(tmp, r.coords, lon0, lat0, EM, NM, True): n += 1
+        elif n == 0: return False
+    uv(out, n); out += tmp; return True
+
 def build_tile(xy):
     x, y = xy; tb = tile_bounds(x, y, Z); lon0, lat0 = (tb[0] + tb[2]) / 2, (tb[1] + tb[3]) / 2; EM, NM = frame(lat0)
-    tbox = box(*tb)
-    w = W(); w.raw(b'BWT1'); w.p('HBxII', VERSION, Z, x, y); w.p('dd', lon0, lat0)
-    w.p('ff', (tb[2] - tb[0]) * EM, (tb[3] - tb[1]) * NM)
-    hmin, hq = heightmap(tb, HM); w.p('fHf', hmin, HM, 0.05); w.raw(hq.tobytes())
-    lc, lcx, lcy = landcover_grid(tb, LC); w.p('H', LC); w.raw(lc.astype(np.uint8).tobytes())
+    tbox = box(*tb); out = bytearray(); side = bytearray()
+    out += b'BWT2' + struct.pack('<HBxIIddff', 2, Z, x, y, lon0, lat0, (tb[2] - tb[0]) * EM, (tb[3] - tb[1]) * NM)
+    # terrain: 49x49 (~9 m, the 10 m source's own detail), 0.1 m steps, planar prediction, zigzag varints
+    xs = np.linspace(tb[0], tb[2], HM2); ys = np.linspace(tb[3], tb[1], HM2); X, Y = np.meshgrid(xs, ys); h = dem_at(X, Y)
+    if np.isnan(h).all(): h = np.zeros_like(h)
+    h = np.where(np.isnan(h), np.nanmean(h), h); Qh = np.round(h / HQ2).astype(np.int64)
+    P = np.zeros_like(Qh); P[0, 1:] = Qh[0, :-1]; P[1:, 0] = Qh[:-1, 0]; P[1:, 1:] = Qh[1:, :-1] + Qh[:-1, 1:] - Qh[:-1, :-1]
+    res = Qh - P; q00 = int(Qh[0, 0]); res[0, 0] = 0
+    out += struct.pack('<Hfi', HM2, HQ2, q00)
+    for v in res.ravel().tolist(): sv(out, v)
+    hmin = float(Qh.min() * HQ2)
+    lc, lcx, lcy = landcover_grid(tb, LC); out += struct.pack('<H', LC); out += lc.astype(np.uint8).tobytes()
     # buildings
     ids = G['by_tile'].get((x, y), []); bl = [G['blds'][i] for i in ids]; bl.sort(key=lambda b: b['id'])
-    recs = []
+    recs = []; tmp = bytearray()
     for b in bl:
         polys = polys_of(b['g'])
         if not polys: continue
         p = max(polys, key=lambda q: q.area)
         ring_ll = list(p.exterior.coords[:-1]); gl = dem_at([c[0] for c in ring_ll], [c[1] for c in ring_ll])
         base = float(np.nanmin(gl)) if not np.isnan(gl).all() else hmin
-        recs.append((b, p, base))
-    w.p('I', len(recs))
-    for b, p, base in recs:
-        w.raw(uuid.UUID(b['id']).bytes if len(b['id']) == 36 else hashlib.md5(b['id'].encode()).digest())
-        w.p('IffffBBBB', fnv(b['id']), base - hmin, b['h'], b['minh'], b['h'] * 0, KIND[b['kind']], ROOF.get(b['roof'], 1), HSRC[b['hs']], b['tier'])
-        rings = [qring(p.exterior.coords[:-1], lon0, lat0, EM, NM)] + [qring(i.coords[:-1], lon0, lat0, EM, NM) for i in p.interiors]
-        rings = [r for r in rings if len(r) >= 3][:255]
-        w.p('B', len(rings))
-        for r in rings: w.p('H', len(r)); w.raw(r.tobytes())
-        w.str(b['name'])
+        one = bytearray()
+        sv(one, int(round(base / HQ2)) - q00); uv(one, int(round(b['h'] * 10))); uv(one, int(round(b['minh'] * 10)))
+        one += bytes((KIND[b['kind']], ROOF.get(b['roof'], 1), HSRC[b['hs']], b['tier']))
+        if not rings_v2(one, p, lon0, lat0, EM, NM): continue
+        tmp += one; recs.append((b, p, base))
+    uv(out, len(recs)); out += tmp
     # roads (clipped to the tile)
-    rr = []
+    rr = bytearray(); nr = 0; rnames = []
     for k in sorted(G['road_tree'].query(tbox, predicate='intersects')):
         g, code, wd, br, nm = G['roads'][k]
         for ln in lines_of(g.intersection(tbox)):
-            q = qring(ln.coords, lon0, lat0, EM, NM)
-            if len(q) >= 2: rr.append((code, wd, br, q, nm))
-    w.p('I', len(rr))
-    for code, wd, br, q, nm in rr:
-        w.p('BBBH', code, int(round(wd * 10)), br, len(q)); w.raw(q.tobytes()); w.str(nm)
+            one = bytearray(bytes((code, min(255, int(round(wd * 2))), br)))
+            if pts_v2(one, ln.coords, lon0, lat0, EM, NM, False): rr += one; nr += 1; rnames.append(nm)
+    uv(out, nr); out += rr
     # water polygons (clipped) and water lines
-    wp = []
+    wp = bytearray(); nw = 0
     for k in sorted(G['wpoly_tree'].query(tbox, predicate='intersects')):
         g, kind = G['wpoly'][k]
-        for p in polys_of(g.intersection(tbox)): wp.append((p, kind))
-    write_polys(w, wp, lon0, lat0, EM, NM, lambda w_, ex: w_.p('B', ex))
-    wl = []
+        for p in polys_of(g.intersection(tbox)):
+            one = bytearray((kind,))
+            if rings_v2(one, p, lon0, lat0, EM, NM): wp += one; nw += 1
+    uv(out, nw); out += wp
+    wl = bytearray(); nl = 0
     for k in sorted(G['wline_tree'].query(tbox, predicate='intersects')):
         g, wd = G['wline'][k]
         for ln in lines_of(g.intersection(tbox)):
-            q = qring(ln.coords, lon0, lat0, EM, NM)
-            if len(q) >= 2: wl.append((wd, q))
-    w.p('H', len(wl))
-    for wd, q in wl: w.p('BH', int(round(wd * 2)), len(q)); w.raw(q.tobytes())
-    # trees
-    tr = tile_trees(tb, lc, lcx, lcy, [p for _, p, _ in recs], lon0, lat0, EM, NM, x, y)
-    w.p('I', len(tr))
-    for e, n_, s in tr: w.p('hhB', e, n_, s)
-    raw = bytes(w.b); comp = zlib.compress(raw, 9)
-    stats = dict(b=len(recs), r=len(rr), wp=len(wp), wl=len(wl), t=len(tr), hs=[r[0]['hs'] for r in recs])
-    return (x, y), comp, len(raw), stats
+            one = bytearray((min(255, int(round(wd * 2))),))
+            if pts_v2(one, ln.coords, lon0, lat0, EM, NM, False): wl += one; nl += 1
+    uv(out, nl); out += wl
+    # sidecar: building ids + names, road names (fetched only when something is tapped or labelled)
+    side += b'BWI2'; uv(side, len(recs))
+    for b, _, _ in recs: side += uuid.UUID(b['id']).bytes if len(b['id']) == 36 else hashlib.md5(b['id'].encode()).digest()
+    for b, _, _ in recs: e = b['name'].encode('utf-8')[:255]; side.append(len(e)); side += e
+    uv(side, len(rnames))
+    for nm in rnames: e = nm.encode('utf-8')[:255]; side.append(len(e)); side += e
+    raw = bytes(out); comp = zlib.compress(raw, 9); scomp = zlib.compress(bytes(side), 9)
+    stats = dict(b=len(recs), r=nr, wp=nw, wl=nl, t=0, hs=[r[0]['hs'] for r in recs], side=len(scomp))
+    return (x, y), comp, len(raw), stats, scomp
 
 # ---------------- z12 overview ----------------
 def build_overview(xy):
@@ -458,17 +484,20 @@ def main():
     if skip_existing:
         n0 = len(tiles); tiles = [xy for xy in tiles if not os.path.exists(os.path.join(out, str(Z), str(xy[0]), f'{xy[1]}.bwt'))]
         print('skip existing', n0 - len(tiles), 'of', n0, flush=True)
-    man = dict(format='BWT1', version=VERSION, region=region, z=Z, overviewZ=ZO, built=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+    man = dict(format='BWT2', version=2, region=region, z=Z, overviewZ=ZO, built=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                sources=json.load(open(os.path.join(data, 'SOURCES.json'))) if os.path.exists(os.path.join(data, 'SOURCES.json')) else {},
                tiles=[], overview=[])
     tot = dict(b=0, r=0, wp=0, wl=0, t=0, bytes=0, raw=0); hsc = {}
     with Pool(int(os.environ.get('BW_PROCS', os.cpu_count()))) as pool:
-        for k, ((x, y), comp, rawn, st) in enumerate(pool.imap_unordered(build_tile, tiles, chunksize=8)):
+        for k, ((x, y), comp, rawn, st, scomp) in enumerate(pool.imap_unordered(build_tile, tiles, chunksize=8)):
             d = os.path.join(out, str(Z), str(x)); os.makedirs(d, exist_ok=True)
             fp = os.path.join(d, f'{y}.bwt'); tmp = fp + f'.{os.getpid()}.tmp'
             # content-addressed: unchanged tiles are not rewritten, so publishing and phone caches only move what changed
             if os.path.exists(fp) and open(fp, 'rb').read() == comp: tot['unchanged'] = tot.get('unchanged', 0) + 1
             else: open(tmp, 'wb').write(comp); os.replace(tmp, fp); tot['changed'] = tot.get('changed', 0) + 1
+            sp = os.path.join(d, f'{y}.bwi')
+            if not (os.path.exists(sp) and open(sp, 'rb').read() == scomp): open(sp + '.tmp', 'wb').write(scomp); os.replace(sp + '.tmp', sp)
+            tot['sidecar'] = tot.get('sidecar', 0) + len(scomp)
             man['tiles'].append([x, y, len(comp), hashlib.sha256(comp).hexdigest()[:16], st['b']])
             for kk in ('b', 'r', 'wp', 'wl', 't'): tot[kk] += st[kk]
             for h in st['hs']: hsc[h] = hsc.get(h, 0) + 1

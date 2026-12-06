@@ -1,4 +1,22 @@
-# BluWorld national tile format, v1 (BWT1 / BWO1)
+# BluWorld national tile formats (BWT2 current; BWT1 / BWO1)
+
+## BWT2 (current street tile, 2026-12-06): about 5.6x smaller than BWT1 at the same visible quality
+Same addressing and tile frame as BWT1 below. zlib stream. `uv` = unsigned LEB128 varint, `sv` = zigzag varint.
+```
+char[4] 'BWT2'  u16 version(2)  u8 z  u8 pad  u32 x  u32 y  f64 lon0  f64 lat0  f32 widthM  f32 heightM
+terrain:   u16 n(49)  f32 q(0.1 m)  i32 Q00  then n*n sv residuals of planar prediction (row 0 = north, col 0 = west; edges shared)
+           Q[r][c] = res + Q[r][c-1] + Q[r-1][c] - Q[r-1][c-1] (first row/col: previous sample), h = Q * q. 49 samples ~ 9 m = the 10 m source's detail
+landcover: u16 n(32)  u8[n*n]
+buildings: uv count { sv base(ground under footprint, q units, minus Q00)  uv height(dm)  uv minHeight(dm)  u8 kind  u8 roof  u8 heightSource  u8 tier
+           uv nRings { uv nPts  sv dx, sv dy ... (0.05 m units, first point from tile centre, then deltas) } }
+roads:     uv count { u8 class  u8 width(0.5 m)  u8 bridge  points as above }
+water:     uv count { u8 kind  uv nRings { points } }
+waterLines:uv count { u8 width(0.5 m)  points }
+```
+- No trees in the file: the phone places them with `BwTrees.Scatter` (same rule and 32-bit hash as `decode.py scatter_trees`, so previews match).
+- Sidecar `16/<x>/<y>.bwi` (zlib, 'BWI2'): uv n, n x 16-byte GERS ids, n names (u8 len + utf8), uv nRoads, road names. Fetched only when a building is tapped or labels are shown.
+
+# BWT1 / BWO1 (v1)
 
 All integers little-endian. Each file is one zlib stream (RFC 1950). Reference decoder: `decode.py`; Unity decoder: `unity/BwTile.cs` (must agree).
 
