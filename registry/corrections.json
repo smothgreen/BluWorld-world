@@ -1,0 +1,33 @@
+[
+  {
+    "id": "a0c3e7af-4f2e-4310-aeab-f84b5468c36d",
+    "set": {
+      "height": 22.5
+    },
+    "reason": "Bakke main block LiDAR height (stepped 22.5 m / 11.3 m); generic layer uses the tall part",
+    "source": "City 2022 LiDAR DSM via the Madison registry",
+    "date": "2026-12-05",
+    "by": "claude"
+  },
+  {
+    "id": "7fd38f61-0e73-45a1-a4cc-7d6411eae3bf",
+    "set": {
+      "height": 26.1,
+      "roof": "flat"
+    },
+    "reason": "The Nick: LiDAR height, flat roof",
+    "source": "City 2022 LiDAR DSM via the Madison registry",
+    "date": "2026-12-05",
+    "by": "claude"
+  },
+  {
+    "id": "70d0851e-1fe5-45c7-bb89-e2d43755d975",
+    "set": {
+      "height": 86.6
+    },
+    "reason": "Capitol dome top for the skyline in the generic layer",
+    "source": "Madison pipeline Capitol proxy",
+    "date": "2026-12-05",
+    "by": "claude"
+  }
+]

@@ -1,0 +1,70 @@
+{
+  "slug": "swenson-hall",
+  "name": "Swenson House",
+  "id": "e917a0d5-9738-4d5d-a9bb-73cb98d1f658",
+  "osm": "w37862320",
+  "region": "dane",
+  "tier": 4,
+  "status": "needs-review",
+  "asset": {
+    "kind": "code",
+    "path": "kit-dressed hall (Dec 4 dorm pass)",
+    "notes": ""
+  },
+  "checklist": {
+    "footprint": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "height": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "roof": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "facade": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "entrances": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "surroundings": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "colliders": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "lods": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "phone": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "issues": [],
+  "log": [
+    {
+      "date": "2026-12-05",
+      "by": "claude",
+      "what": "record created; seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project"
+    }
+  ]
+}

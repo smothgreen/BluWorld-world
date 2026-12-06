@@ -1,0 +1,81 @@
+{
+  "slug": "bakke",
+  "name": "Bakke Recreation & Wellbeing Center",
+  "id": "a0c3e7af-4f2e-4310-aeab-f84b5468c36d",
+  "osm": "w916831421",
+  "region": "dane",
+  "tier": 5,
+  "status": "needs-review",
+  "asset": {
+    "kind": "blender",
+    "path": "Pipeline/campus Blender hero (campus_landmarks.bytes)",
+    "notes": ""
+  },
+  "checklist": {
+    "footprint": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "height": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "roof": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "facade": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "entrances": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "surroundings": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "colliders": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "lods": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "phone": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "issues": [
+    {
+      "opened": "2026-12-05",
+      "text": "Bakke deck stays held (not walkable)",
+      "closed": null
+    },
+    {
+      "opened": "2026-12-05",
+      "text": "windows saw through to outside on phone (Dec 3), confirm fixed",
+      "closed": null
+    }
+  ],
+  "log": [
+    {
+      "date": "2026-12-05",
+      "by": "claude",
+      "what": "record created; seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project"
+    }
+  ]
+}

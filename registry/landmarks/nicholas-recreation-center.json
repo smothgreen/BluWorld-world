@@ -1,0 +1,76 @@
+{
+  "slug": "nicholas-recreation-center",
+  "name": "Nicholas Recreation Center",
+  "id": "7fd38f61-0e73-45a1-a4cc-7d6411eae3bf",
+  "osm": "w1000383053",
+  "region": "dane",
+  "tier": 5,
+  "status": "needs-review",
+  "asset": {
+    "kind": "blender",
+    "path": "Blender hero (campus_landmarks.bytes); Nick block mockup pass",
+    "notes": ""
+  },
+  "checklist": {
+    "footprint": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "height": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "roof": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "facade": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "entrances": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "surroundings": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "colliders": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "lods": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "phone": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "issues": [
+    {
+      "opened": "2026-12-05",
+      "text": "standing GPU bursts 30-65 ms at -32 m pose (Dec 4), needs Instruments",
+      "closed": null
+    }
+  ],
+  "log": [
+    {
+      "date": "2026-12-05",
+      "by": "claude",
+      "what": "record created; seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project"
+    }
+  ]
+}

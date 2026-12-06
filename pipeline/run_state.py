@@ -8,6 +8,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 a = sys.argv[1:]; sdir, data, dem, out = a[:4]
 reg = a[a.index('--registry') + 1] if '--registry' in a else ''
 only = a[a.index('--only') + 1].split(',') if '--only' in a else None
+rebake = '--rebake' in a   # re-run every county over existing tiles; unchanged tiles are left untouched
 LAYERS = [('buildings', 'building', 'buildings', 'id,names,sources,height,num_floors,min_height,subtype,class,roof_shape,roof_height,is_underground,has_parts,geometry,bbox'),
           ('transportation', 'segment', 'segments', 'id,names,subtype,class,subclass,road_flags,width_rules,level_rules,geometry,bbox'),
           ('base', 'water', 'water', 'id,names,subtype,class,is_intermittent,geometry,bbox'),
@@ -21,7 +22,7 @@ idx.sort(key=lambda c: -c['area'] if False else c['slug'])
 for c in idx:
     slug = c['slug']
     if only and slug not in only: continue
-    if os.path.exists(os.path.join(out, f'manifest-{slug}.json')): continue
+    if os.path.exists(os.path.join(out, f'manifest-{slug}.json')) and not rebake: continue
     t = time.time(); x0, y0, x1, y1 = c['bbox']; p = 0.012; bb = f'{x0 - p},{y0 - p},{x1 + p},{y1 + p}'
     for th, ty, nm, cols in LAYERS:
         f = os.path.join(data, f'{slug}-{nm}.parquet')
@@ -30,10 +31,10 @@ for c in idx:
             os.replace(f + '.part', f)
     tf = time.time() - t
     env = dict(os.environ, BW_DEM_DIR=dem)
-    cmd = [sys.executable, '-I', os.path.join(HERE, 'bake.py'), slug, os.path.join(sdir, 'counties', f'{slug}.geojson'), data, out, '--skip-existing', '--no-overview']
+    cmd = [sys.executable, '-I', os.path.join(HERE, 'bake.py'), slug, os.path.join(sdir, 'counties', f'{slug}.geojson'), data, out, '--no-overview'] + ([] if rebake else ['--skip-existing'])
     if reg: cmd += ['--madison-registry', reg]
     r = subprocess.run(cmd, env=env, capture_output=True, text=True)
     if r.returncode: log('FAIL', slug, r.stderr[-800:]); continue
     tot = json.loads(r.stdout.strip().splitlines()[-1])['totals']
-    log('done', slug, 'fetch', round(tf), 's bake', round(time.time() - t - tf), 's tiles bytes', tot['bytes'], 'buildings', tot['b'])
+    log('done', slug, 'fetch', round(tf), 's bake', round(time.time() - t - tf), 's tiles bytes', tot['bytes'], 'buildings', tot['b'], 'changed', tot.get('changed', 0), 'unchanged', tot.get('unchanged', 0))
 log('state pass finished')

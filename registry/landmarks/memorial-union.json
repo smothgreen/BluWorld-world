@@ -1,0 +1,81 @@
+{
+  "slug": "memorial-union",
+  "name": "Memorial Union",
+  "id": "f24b076b-7f9f-4798-9ffb-ccebe20dc73e",
+  "osm": "r19355831",
+  "region": "dane",
+  "tier": 4,
+  "status": "needs-review",
+  "asset": {
+    "kind": "code",
+    "path": "build terrace1 (MadisonLandmarks); Terrace chairs original design",
+    "notes": ""
+  },
+  "checklist": {
+    "footprint": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "height": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "roof": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "facade": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "entrances": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "surroundings": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "colliders": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "lods": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "phone": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "issues": [
+    {
+      "opened": "2026-12-05",
+      "text": "phone frame time not measured after terrace1 (+93k tris)",
+      "closed": null
+    },
+    {
+      "opened": "2026-12-05",
+      "text": "string lights looked bad (Dec 5): fix or remove",
+      "closed": null
+    }
+  ],
+  "log": [
+    {
+      "date": "2026-12-05",
+      "by": "claude",
+      "what": "record created; seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project"
+    }
+  ]
+}

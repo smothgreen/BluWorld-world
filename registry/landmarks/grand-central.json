@@ -1,0 +1,70 @@
+{
+  "slug": "grand-central",
+  "name": "Grand Central",
+  "id": "56863438-1a5d-4d4a-876c-d62580fe5c8f",
+  "osm": "w153640727",
+  "region": "dane",
+  "tier": 1,
+  "status": "todo",
+  "asset": {
+    "kind": "none",
+    "path": null,
+    "notes": ""
+  },
+  "checklist": {
+    "footprint": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "height": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "roof": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "facade": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "entrances": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "surroundings": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "colliders": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "lods": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "phone": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "issues": [],
+  "log": [
+    {
+      "date": "2026-12-05",
+      "by": "claude",
+      "what": "record created; seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project"
+    }
+  ]
+}

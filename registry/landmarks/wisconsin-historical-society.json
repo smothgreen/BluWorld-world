@@ -1,0 +1,70 @@
+{
+  "slug": "wisconsin-historical-society",
+  "name": "Wisconsin Historical Society",
+  "id": "75306d57-22d1-4619-932b-66dcac877499",
+  "osm": "w37804099",
+  "region": "dane",
+  "tier": 4,
+  "status": "needs-review",
+  "asset": {
+    "kind": "code",
+    "path": null,
+    "notes": ""
+  },
+  "checklist": {
+    "footprint": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "height": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "roof": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "facade": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "entrances": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "surroundings": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "colliders": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "lods": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "phone": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "issues": [],
+  "log": [
+    {
+      "date": "2026-12-05",
+      "by": "claude",
+      "what": "record created; seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project"
+    }
+  ]
+}

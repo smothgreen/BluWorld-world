@@ -1,0 +1,81 @@
+{
+  "slug": "wisconsin-state-capitol",
+  "name": "Wisconsin State Capitol",
+  "id": "70d0851e-1fe5-45c7-bb89-e2d43755d975",
+  "osm": "w26720999",
+  "region": "dane",
+  "tier": 4,
+  "status": "in-progress",
+  "asset": {
+    "kind": "code",
+    "path": "MadisonLandmarks Capitol proxy 86.6 m",
+    "notes": ""
+  },
+  "checklist": {
+    "footprint": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "height": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "roof": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "facade": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "entrances": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "surroundings": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "colliders": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "lods": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "phone": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "issues": [
+    {
+      "opened": "2026-12-05",
+      "text": "four wings do not read well",
+      "closed": null
+    },
+    {
+      "opened": "2026-12-05",
+      "text": "Square fronts unfinished",
+      "closed": null
+    }
+  ],
+  "log": [
+    {
+      "date": "2026-12-05",
+      "by": "claude",
+      "what": "record created; seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project"
+    }
+  ]
+}

@@ -1,0 +1,70 @@
+{
+  "slug": "waters-residence-hall",
+  "name": "Waters Residence Hall",
+  "id": "fbbc13b9-6f1f-4e2b-bd9a-2aa2b9401daa",
+  "osm": "w37751511",
+  "region": "dane",
+  "tier": 1,
+  "status": "todo",
+  "asset": {
+    "kind": "none",
+    "path": null,
+    "notes": ""
+  },
+  "checklist": {
+    "footprint": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "height": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "roof": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "facade": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "entrances": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "surroundings": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "colliders": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "lods": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "phone": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "issues": [],
+  "log": [
+    {
+      "date": "2026-12-06",
+      "by": "claude",
+      "what": "record created; seeded from the Unity HANDOFF (2026-12-04/05)"
+    }
+  ]
+}

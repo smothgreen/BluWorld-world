@@ -1,0 +1,91 @@
+{
+  "slug": "bascom-hall",
+  "name": "Bascom Hall",
+  "id": "72b43344-3192-4948-acaa-4b45f2692caa",
+  "osm": "r17672451",
+  "region": "dane",
+  "tier": 5,
+  "status": "needs-review",
+  "asset": {
+    "kind": "blender",
+    "path": "Pipeline/campus/bascom/asset/bascom_lincoln.blend; Assets/BluWorld/Scenes/BascomLincolnTest.unity",
+    "notes": ""
+  },
+  "checklist": {
+    "footprint": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "height": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "roof": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "facade": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "entrances": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "surroundings": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "colliders": {
+      "state": "todo",
+      "note": "",
+      "date": null
+    },
+    "lods": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    },
+    "phone": {
+      "state": "done",
+      "note": "seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project",
+      "date": "2026-12-05"
+    }
+  },
+  "references": [],
+  "issues": [
+    {
+      "opened": "2026-12-05",
+      "text": "no dome (burned 1916)",
+      "closed": null
+    },
+    {
+      "opened": "2026-12-05",
+      "text": "29 ms p95 settle back at Lincoln",
+      "closed": null
+    },
+    {
+      "opened": "2026-12-05",
+      "text": "archival aerial p.53 never provided",
+      "closed": null
+    },
+    {
+      "opened": "2026-12-05",
+      "text": "hill grade vs City 2022 DEM to verify",
+      "closed": null
+    }
+  ],
+  "log": [
+    {
+      "date": "2026-12-05",
+      "by": "claude",
+      "what": "record created; seeded from the Unity HANDOFF (2026-12-04/05); verify against the Mac project"
+    }
+  ]
+}

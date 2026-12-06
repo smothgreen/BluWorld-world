@@ -25,6 +25,7 @@ Overture release is pinned in `ov.py` (2026-11-18.0). Reads are anonymous S3 wit
 - `pipeline/decode.py`: reference decoder. `render.py`: top-down proof renders from decoded tiles.
 - `unity/`: `BwTile.cs` (decoder), `BwMeshKit.cs` (generic meshes, worker-thread safe), `BwEarcut.cs`, `BwWorldStreamer.cs` (MonoBehaviour), `BwVertexColorLit.shader`.
 - `test/`: `MeshDump.cs` (headless mesh build with the Unity code under mono) and `render3d.py` (offline preview, not a Unity capture).
+- `docs/NOTES-SYSTEM.md`: landmark records, corrections and how re-bakes stay incremental.
 - `docs/TILE-FORMAT-BWT1.md`: format spec. `docs/INTEGRATION.md`: how to drop it into the ArtPass project.
 
 ## Bake a whole state (resumable, county by county)

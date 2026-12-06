@@ -43,7 +43,8 @@ LANDCOVER = dict(forest='forest', shrub='shrub', grass='grass', crop='crop', wet
 def landuse_class(sub, cls):
     if sub == 'golf': return 'sand' if cls == 'bunker' else 'golf'
     if cls in ('pitch', 'track', 'playground'): return 'pitch'
-    if sub in ('park', 'recreation', 'managed', 'protected', 'cemetery') or cls in ('grass', 'meadow', 'village_green'): return 'park'
+    if sub == 'protected': return None   # national forests, reserves, tribal land: let land cover decide (was flat park green)
+    if sub in ('park', 'recreation', 'managed', 'cemetery') or cls in ('grass', 'meadow', 'village_green'): return 'park'
     if sub == 'agriculture': return 'farmyard' if cls == 'farmyard' else 'crop'
     if sub == 'residential': return 'lawn'
     if sub in ('developed', 'pedestrian', 'transportation') or cls in ('commercial', 'retail', 'industrial', 'parking'): return 'paved'
@@ -71,7 +72,7 @@ FALLBACK_H = dict(house=7.0, garage=3.5, shed=3.0, barn=8.0, roof=4.0, apartment
                   shop=6.0, office=12.0, school=9.0, university=14.0, church=12.0, civic=10.0, hospital=18.0, hotel=15.0, stadium=15.0,
                   farm=7.0, generic=7.0)
 ROOF = dict(none=0, flat=1, gabled=2, hipped=3, pyramidal=4, gambrel=5, mansard=6, saltbox=7, dome=8, onion=9, round=10, skillion=11, spherical=12)
-HSRC = dict(lidar=0, osm_height=1, osm_levels=2, esri=3, ml=4, fallback=5, usgs_lidar=6)
+HSRC = dict(lidar=0, osm_height=1, osm_levels=2, esri=3, ml=4, fallback=5, usgs_lidar=6, correction=7)
 
 def fnv(s):
     h = 2166136261
@@ -83,8 +84,22 @@ def hrand(*k):   # deterministic [0,1)
 # ---------------- globals (filled before fork) ----------------
 G = {}
 
+REGDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'registry')
+
+def load_notes():
+    """Corrections (applied to every bake) and landmark records (tier overrides), keyed by GERS id or osm:<id>."""
+    corr, lm = {}, {}
+    cp = os.path.join(REGDIR, 'corrections.json')
+    if os.path.exists(cp):
+        for c in json.load(open(cp)): corr.setdefault(c['id'], {}).update(c.get('set', {}))
+    for f in sorted(glob.glob(os.path.join(REGDIR, 'landmarks', '*.json'))):
+        r = json.load(open(f))
+        for k in ([r['id']] if r.get('id') else []) + (['osm:' + r['osm']] if r.get('osm') else []): lm[k] = r
+    return corr, lm
+
 def load(region, boundary, data, registry):
     t = time.time()
+    CORR, LM = load_notes(); G['notes'] = dict(corrections=len(CORR), landmarks=len({id(v) for v in LM.values()}))
     B = shape(json.load(open(boundary))['geometry']); G['boundary'] = B
     # DEM mosaic over the boundary bbox (+0.01 deg)
     x0, y0, x1, y1 = B.bounds; pad = 0.02; bb = (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
@@ -133,11 +148,20 @@ def load(region, boundary, data, registry):
             if rsrc.startswith('LiDAR') or rsrc.startswith('OSM height'):
                 h, hs = rh, ('lidar' if rsrc.startswith('LiDAR') else 'osm_height')
             tier = max(tier, rtier); name = name or rname
-        rs_ = r['roof_shape'] or ''
+        # landmark records and corrections win over everything above
+        rec = LM.get(r['id']) or (LM.get('osm:' + osm) if osm else None)
+        if rec: tier = max(tier, int(rec.get('tier', 1))); name = name or rec.get('name', '')
+        cset = dict(CORR.get('osm:' + osm, {}) if osm else {}); cset.update(CORR.get(r['id'], {}))
+        if cset.get('hide'): continue
+        if 'height' in cset: h, hs = float(cset['height']), 'correction'
+        if 'kind' in cset and cset['kind'] in KIND: kind = cset['kind']
+        if 'name' in cset: name = cset['name']
+        if 'tier' in cset: tier = int(cset['tier'])
+        rs_ = cset.get('roof') or r['roof_shape'] or ''
         if rs_ not in ROOF:
             area_m2 = g.area * frame(c.y)[0] * frame(c.y)[1]
             rs_ = 'gabled' if (kind in ('house', 'garage', 'shed', 'barn', 'farm') and area_m2 < 400 and h < 14) else 'flat'
-        blds.append(dict(id=r['id'], osm=osm, g=g, lon=c.x, lat=c.y, h=min(h, 400.0), minh=float(r['min_height'] or 0), hs=hs, kind=kind,
+        blds.append(dict(id=r['id'], osm=osm, g=g, lon=c.x, lat=c.y, h=min(h, 400.0), minh=float(cset.get('minHeight', r['min_height'] or 0)), hs=hs, kind=kind,
                          roof=rs_, tier=tier, name=name, src=base, cls=cls))
     G['blds'] = blds
     print('buildings', len(blds), round(time.time() - t, 1), 's', flush=True)
@@ -424,8 +448,13 @@ def main():
     registry = a[a.index('--madison-registry') + 1] if '--madison-registry' in a else None
     only = [tuple(map(int, s.split(','))) for s in a[a.index('--only') + 1].split(';')] if '--only' in a else None
     skip_existing = '--skip-existing' in a; no_overview = '--no-overview' in a
+    for_b = a[a.index('--for-buildings') + 1].split(',') if '--for-buildings' in a else None
     load(region, boundary, data, registry)
     tiles = only or G['tiles']; t = time.time()
+    if for_b:   # fast loop for landmark work: only the tiles holding these buildings (GERS ids or osm:<id>)
+        want = set(for_b); tiles = sorted({(int(tx), int(ty)) for b in G['blds'] if b['id'] in want or ('osm:' + str(b['osm'])) in want
+                                           for tx, ty in [lonlat_to_tile(b['lon'], b['lat'], Z)]}); no_overview = True
+        print('tiles for buildings', tiles, flush=True)
     if skip_existing:
         n0 = len(tiles); tiles = [xy for xy in tiles if not os.path.exists(os.path.join(out, str(Z), str(xy[0]), f'{xy[1]}.bwt'))]
         print('skip existing', n0 - len(tiles), 'of', n0, flush=True)
@@ -437,7 +466,9 @@ def main():
         for k, ((x, y), comp, rawn, st) in enumerate(pool.imap_unordered(build_tile, tiles, chunksize=8)):
             d = os.path.join(out, str(Z), str(x)); os.makedirs(d, exist_ok=True)
             fp = os.path.join(d, f'{y}.bwt'); tmp = fp + f'.{os.getpid()}.tmp'
-            open(tmp, 'wb').write(comp); os.replace(tmp, fp)
+            # content-addressed: unchanged tiles are not rewritten, so publishing and phone caches only move what changed
+            if os.path.exists(fp) and open(fp, 'rb').read() == comp: tot['unchanged'] = tot.get('unchanged', 0) + 1
+            else: open(tmp, 'wb').write(comp); os.replace(tmp, fp); tot['changed'] = tot.get('changed', 0) + 1
             man['tiles'].append([x, y, len(comp), hashlib.sha256(comp).hexdigest()[:16], st['b']])
             for kk in ('b', 'r', 'wp', 'wl', 't'): tot[kk] += st[kk]
             for h in st['hs']: hsc[h] = hsc.get(h, 0) + 1
@@ -450,8 +481,10 @@ def main():
                 open(os.path.join(d, f'{y}.bwo'), 'wb').write(comp)
                 man['overview'].append([x, y, len(comp), hashlib.sha256(comp).hexdigest()[:16]]); tot['bytes_overview'] = tot.get('bytes_overview', 0) + len(comp)
     man['tiles'].sort(); man['overview'].sort(); man['totals'] = tot; man['heightSources'] = hsc
-    man['bakeSeconds'] = round(time.time() - t, 1)
-    json.dump(man, open(os.path.join(out, f'manifest-{region}.json' if no_overview else 'manifest.json'), 'w'), separators=(',', ':'))
+    man['bakeSeconds'] = round(time.time() - t, 1); man['notes'] = G.get('notes', {})
+    man['code'] = hashlib.sha256(open(os.path.abspath(__file__), 'rb').read()).hexdigest()[:16]
+    mname = f'manifest-{region}-patch.json' if for_b else (f'manifest-{region}.json' if no_overview else 'manifest.json')
+    json.dump(man, open(os.path.join(out, mname), 'w'), separators=(',', ':'))
     print(json.dumps(dict(totals=tot, heightSources=hsc, seconds=man['bakeSeconds'])), flush=True)
 
 if __name__ == '__main__':
