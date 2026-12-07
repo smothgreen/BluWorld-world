@@ -18,6 +18,7 @@ LAYERS = [('buildings', 'building', 'buildings', 'id,names,sources,height,num_fl
           ('base', 'land_use', 'landuse', 'id,names,subtype,class,surface,geometry,bbox')]
 os.makedirs(out, exist_ok=True); os.makedirs(data, exist_ok=True)
 LK = threading.Lock()
+BSEM = threading.Semaphore(2)   # a buildings fetch peaks near 4 GB; at most two at once on a 15 GB box
 def log(*m):
     s = time.strftime('%H:%M:%S ') + ' '.join(map(str, m))
     with LK: print(s, flush=True); open(os.path.join(out, 'run.log'), 'a').write(s + '\n')
@@ -32,7 +33,10 @@ def one(c):
         th, ty, nm, cols = L; f = os.path.join(data, f'{slug}-{nm}.parquet')
         if os.path.exists(f): return None
         for attempt in range(4):
-            rr = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'fetch_layer.py'), th, ty, bb, f + '.part', cols], capture_output=True, text=True)
+            if nm == 'buildings': BSEM.acquire()
+            try: rr = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'fetch_layer.py'), th, ty, bb, f + '.part', cols], capture_output=True, text=True)
+            finally:
+                if nm == 'buildings': BSEM.release()
             if rr.returncode == 0: os.replace(f + '.part', f); return None
             time.sleep(20 * (attempt + 1))
         return f'{nm}: {rr.stderr[-400:]}'
