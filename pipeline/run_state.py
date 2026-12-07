@@ -18,7 +18,7 @@ LAYERS = [('buildings', 'building', 'buildings', 'id,names,sources,height,num_fl
           ('base', 'land_use', 'landuse', 'id,names,subtype,class,surface,geometry,bbox')]
 os.makedirs(out, exist_ok=True); os.makedirs(data, exist_ok=True)
 LK = threading.Lock()
-BSEM = threading.Semaphore(2)   # a buildings fetch peaks near 4 GB; at most two at once on a 15 GB box
+BSEM = threading.Semaphore(int(os.environ.get('BW_FETCH_BUILDINGS', '2')))   # a buildings fetch peaks near 4 GB; at most two at once on a 15 GB box
 def log(*m):
     s = time.strftime('%H:%M:%S ') + ' '.join(map(str, m))
     with LK: print(s, flush=True); open(os.path.join(out, 'run.log'), 'a').write(s + '\n')

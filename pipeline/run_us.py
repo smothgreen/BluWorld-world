@@ -9,6 +9,7 @@ import shapely
 from shapely.geometry import shape, box, mapping
 HERE = os.path.dirname(os.path.abspath(__file__))
 a = sys.argv[1:]; root, work, dem, pub = a[:4]
+also = a[a.index('--also-done') + 1].split(',') if '--also-done' in a else []   # other publish dirs whose DONE.json counts
 jobs = a[a.index('--jobs') + 1] if '--jobs' in a else '3'
 ORDER = ('ia il mi nd sd ne mo in oh ky ks ok ar tn ms al la tx nm co wy mt id wa or ca nv ut az '
          'ga fl sc nc va wv md de dc pa nj ny ct ri ma vt nh me').split()
@@ -66,7 +67,7 @@ def fetch_dem(need):
     with ThreadPoolExecutor(6) as ex: got = sum(ex.map(_dem_one, sorted(need)))   # USGS serves ~10 MB/s per stream
     return got, round(time.time() - t)
 
-MAXCELLS = 40
+MAXCELLS = 30   # ~9 GB of DEM at a time; local disk also holds unsynced output
 def make_batches(us):
     us = sorted(us, key=lambda u: (u['bbox'][0] + u['bbox'][2]) / 2); out = [[]]; cur = set()
     for u in us:
@@ -74,6 +75,8 @@ def make_batches(us):
         if out[-1] and len(cur | c) > MAXCELLS: out.append([]); cur = set()
         out[-1].append(u); cur |= c
     return out
+
+def is_done(st): return any(os.path.exists(os.path.join(d, st, 'DONE.json')) for d in [pub] + also)
 
 def evict(keep):
     for f in os.listdir(dem):
@@ -107,10 +110,10 @@ fin = None
 for k, st in [(k, st) for _ in range(2) for k, st in enumerate(states)]:   # second pass picks up incomplete states
     done = os.path.join(pub, st, 'DONE.json')
     if fin and fin.st == st: fin.join()
-    if os.path.exists(done): continue
+    if is_done(st): continue
     if not os.path.exists(os.path.join(root, st, 'counties', 'index.json')): log('skip', st, 'no counties'); continue
     t0 = time.time(); udir, us = units(st); need = cells(us)
-    nxt = next((s for s in states[k + 1:] if not os.path.exists(os.path.join(pub, s, 'DONE.json'))), None)
+    nxt = next((s for s in states[k + 1:] if not is_done(s)), None)
     out = os.path.join(work, st, 'out'); data = os.path.join(work, st, 'data'); os.makedirs(out, exist_ok=True)
     env = dict(os.environ, BW_PACK='1', BW_DROP_DATA='1')
     batches = make_batches(us)   # big states (Texas needs ~150 DEM cells, ~45 GB) go in longitude bands of <= MAXCELLS cells
