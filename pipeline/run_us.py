@@ -1,0 +1,105 @@
+"""Bake the US state by state, resumable, with a small local disk footprint.
+python3 -I run_us.py <us_root from q_us_counties.py> <work_dir> <dem_dir> <publish_dir> [--states ia,il,...] [--jobs 3]
+Per state: split very large counties into <=1 deg pieces, download the 1/3 arc-second DEM cells it needs, fetch + bake every
+county into one SQLite pack (store.py), build the z12 overview, copy the pack to <publish_dir>/<st>/ in 450 MB gzip parts,
+write DONE.json there, then delete the local pack, data and unneeded DEM. A state with DONE.json is skipped on rerun."""
+import gzip, json, math, os, shutil, subprocess, sys, threading, time, urllib.request, urllib.error
+from concurrent.futures import ThreadPoolExecutor
+import shapely
+from shapely.geometry import shape, box, mapping
+HERE = os.path.dirname(os.path.abspath(__file__))
+a = sys.argv[1:]; root, work, dem, pub = a[:4]
+jobs = a[a.index('--jobs') + 1] if '--jobs' in a else '3'
+ORDER = ('ia il mi nd sd ne mo in oh ky ks ok ar tn ms al la tx nm co wy mt id wa or ca nv ut az '
+         'ga fl sc nc va wv md de dc pa nj ny ct ri ma vt nh me').split()
+states = a[a.index('--states') + 1].split(',') if '--states' in a else ORDER
+DEM_URL = 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/{n}/USGS_13_{n}.tif'
+os.makedirs(work, exist_ok=True); os.makedirs(dem, exist_ok=True)
+def log(*m):
+    s = time.strftime('%Y-%m-%d %H:%M:%S ') + ' '.join(map(str, m)); print(s, flush=True); open(os.path.join(work, 'us.log'), 'a').write(s + '\n')
+
+def units(st):
+    """Counties, with any county over ~1 square degree cut into 1-degree pieces so one bake never holds a huge area."""
+    sdir = os.path.join(root, st); out = os.path.join(work, st, 'units'); idxp = os.path.join(out, 'counties', 'index.json')
+    if os.path.exists(idxp): return os.path.join(work, st, 'units'), json.load(open(idxp))
+    os.makedirs(os.path.join(out, 'counties'), exist_ok=True); res = []
+    for c in json.load(open(os.path.join(sdir, 'counties', 'index.json'))):
+        g = shape(json.load(open(os.path.join(sdir, 'counties', c['slug'] + '.geojson')))['geometry'])
+        x0, y0, x1, y1 = g.bounds; parts = [(c['slug'], g)]
+        if (x1 - x0) * (y1 - y0) > 1.2:
+            parts = []
+            for i in range(math.floor(x0), math.ceil(x1)):
+                for j in range(math.floor(y0), math.ceil(y1)):
+                    p = g.intersection(box(i, j, i + 1, j + 1))
+                    if not p.is_empty and p.area > 1e-7: parts.append((f"{c['slug']}-{abs(i)}-{j}", p))
+        for slug, p in parts:
+            json.dump({"type": "Feature", "properties": {"name": c['name']}, "geometry": mapping(p)}, open(os.path.join(out, 'counties', slug + '.geojson'), 'w'))
+            res.append(dict(slug=slug, name=c['name'], bbox=list(p.bounds), area=p.area))
+    json.dump(res, open(idxp, 'w')); return out, res
+
+def cells(us):
+    s = set()
+    for u in us:
+        x0, y0, x1, y1 = u['bbox']; x0 -= 0.02; y0 -= 0.02; x1 += 0.02; y1 += 0.02
+        for lat in range(math.floor(y0) + 1, math.floor(y1) + 2):
+            for lon in range(math.ceil(-x1), math.ceil(-x0) + 1): s.add(f'n{lat:02d}w{lon:03d}')
+    return s
+
+def _dem_one(n):
+    f = os.path.join(dem, f'USGS_13_{n}.tif')
+    if os.path.exists(f) or os.path.exists(f + '.missing'): return 0
+    tmp = f'{f}.{threading.get_ident()}.part'
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(DEM_URL.format(n=n), timeout=120) as r, open(tmp, 'wb') as w: shutil.copyfileobj(r, w, 1 << 22)
+            os.replace(tmp, f); return 1
+        except urllib.error.HTTPError as e:
+            if e.code == 404: open(f + '.missing', 'w').close(); return 0
+            time.sleep(15 * (attempt + 1))
+        except Exception: time.sleep(15 * (attempt + 1))
+    return 0
+
+def fetch_dem(need):
+    t = time.time()
+    with ThreadPoolExecutor(6) as ex: got = sum(ex.map(_dem_one, sorted(need)))   # USGS serves ~10 MB/s per stream
+    return got, round(time.time() - t)
+
+def evict(keep):
+    for f in os.listdir(dem):
+        if (f.endswith('.tif') and f[8:-4] not in keep) or f.endswith('.part'): os.remove(os.path.join(dem, f))
+
+for k, st in enumerate(states):
+    done = os.path.join(pub, st, 'DONE.json')
+    if os.path.exists(done): continue
+    if not os.path.exists(os.path.join(root, st, 'counties', 'index.json')): log('skip', st, 'no counties'); continue
+    t0 = time.time(); udir, us = units(st); need = cells(us)
+    nxt = next((s for s in states[k + 1:] if not os.path.exists(os.path.join(pub, s, 'DONE.json'))), None)
+    keep = need | (cells(units(nxt)[1]) if nxt else set()); evict(keep)
+    got, dt = fetch_dem(need); log(st, 'units', len(us), 'dem cells', len(need), 'downloaded', got, 'in', dt, 's')
+    out = os.path.join(work, st, 'out'); data = os.path.join(work, st, 'data'); os.makedirs(out, exist_ok=True)
+    env = dict(os.environ, BW_PACK='1', BW_DROP_DATA='1')
+    pre = threading.Thread(target=fetch_dem, args=(cells(units(nxt)[1]) - need,), daemon=True) if nxt else None
+    if pre: pre.start()
+    subprocess.run([sys.executable, '-I', os.path.join(HERE, 'run_state.py'), udir, data, dem, out, '--jobs', jobs], env=env)
+    fails = [l for l in open(os.path.join(out, 'run.log')) if ' FAIL' in l] if os.path.exists(os.path.join(out, 'run.log')) else []
+    missing = [u['slug'] for u in us if not os.path.exists(os.path.join(out, f"manifest-{u['slug']}.json"))]
+    if pre: pre.join()
+    if missing: log(st, 'INCOMPLETE', len(missing), 'units missing, e.g.', missing[:5]); continue
+    tb = time.time()
+    subprocess.run([sys.executable, '-I', os.path.join(HERE, 'overview_from_tiles.py'), out, '3'], env=env, check=True, capture_output=True)
+    tov = round(time.time() - tb)
+    import sqlite3
+    c = sqlite3.connect(os.path.join(out, 'tiles.sqlite')); c.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    cnt = dict(c.execute('SELECT ext, COUNT(*) FROM t GROUP BY ext').fetchall()); byt = dict(c.execute('SELECT ext, SUM(LENGTH(data)) FROM t GROUP BY ext').fetchall()); c.close()
+    blds = sum(json.load(open(os.path.join(out, f"manifest-{u['slug']}.json")))['totals']['b'] for u in us)
+    pd = os.path.join(pub, st); os.makedirs(pd, exist_ok=True)
+    for f in os.listdir(pd):
+        if f.startswith(f'{st}-v2-tiles.sqlite.gz.part-'): os.remove(os.path.join(pd, f))
+    subprocess.run(f"gzip -1 -c {out}/tiles.sqlite | split -d -a 2 -b 450m - {pd}/{st}-v2-tiles.sqlite.gz.part-", shell=True, check=True)
+    subprocess.run(f"cd {out} && tar czf {pd}/{st}-v2-manifests.tar.gz manifest-*.json run.log", shell=True, check=True)
+    info = dict(state=st, units=len(us), buildings=blds, tiles=cnt, bytes=byt, demCells=len(need), overviewSeconds=tov,
+                totalSeconds=round(time.time() - t0), finished=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+    json.dump(info, open(done, 'w'), indent=1)
+    log(st, 'DONE', json.dumps(info))
+    shutil.rmtree(os.path.join(work, st))
+log('pass finished')

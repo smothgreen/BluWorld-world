@@ -476,13 +476,14 @@ def main():
     skip_existing = '--skip-existing' in a; no_overview = '--no-overview' in a
     for_b = a[a.index('--for-buildings') + 1].split(',') if '--for-buildings' in a else None
     load(region, boundary, data, registry)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from store import Store; ST = Store(out)
     tiles = only or G['tiles']; t = time.time()
     if for_b:   # fast loop for landmark work: only the tiles holding these buildings (GERS ids or osm:<id>)
         want = set(for_b); tiles = sorted({(int(tx), int(ty)) for b in G['blds'] if b['id'] in want or ('osm:' + str(b['osm'])) in want
                                            for tx, ty in [lonlat_to_tile(b['lon'], b['lat'], Z)]}); no_overview = True
         print('tiles for buildings', tiles, flush=True)
     if skip_existing:
-        n0 = len(tiles); tiles = [xy for xy in tiles if not os.path.exists(os.path.join(out, str(Z), str(xy[0]), f'{xy[1]}.bwt'))]
+        n0 = len(tiles); tiles = [xy for xy in tiles if not ST.has(Z, xy[0], xy[1], 'bwt')]
         print('skip existing', n0 - len(tiles), 'of', n0, flush=True)
     man = dict(format='BWT2', version=2, region=region, z=Z, overviewZ=ZO, built=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                sources=json.load(open(os.path.join(data, 'SOURCES.json'))) if os.path.exists(os.path.join(data, 'SOURCES.json')) else {},
@@ -490,13 +491,10 @@ def main():
     tot = dict(b=0, r=0, wp=0, wl=0, t=0, bytes=0, raw=0); hsc = {}
     with Pool(int(os.environ.get('BW_PROCS', os.cpu_count()))) as pool:
         for k, ((x, y), comp, rawn, st, scomp) in enumerate(pool.imap_unordered(build_tile, tiles, chunksize=8)):
-            d = os.path.join(out, str(Z), str(x)); os.makedirs(d, exist_ok=True)
-            fp = os.path.join(d, f'{y}.bwt'); tmp = fp + f'.{os.getpid()}.tmp'
             # content-addressed: unchanged tiles are not rewritten, so publishing and phone caches only move what changed
-            if os.path.exists(fp) and open(fp, 'rb').read() == comp: tot['unchanged'] = tot.get('unchanged', 0) + 1
-            else: open(tmp, 'wb').write(comp); os.replace(tmp, fp); tot['changed'] = tot.get('changed', 0) + 1
-            sp = os.path.join(d, f'{y}.bwi')
-            if not (os.path.exists(sp) and open(sp, 'rb').read() == scomp): open(sp + '.tmp', 'wb').write(scomp); os.replace(sp + '.tmp', sp)
+            if ST.put(Z, x, y, 'bwt', comp): tot['changed'] = tot.get('changed', 0) + 1
+            else: tot['unchanged'] = tot.get('unchanged', 0) + 1
+            ST.put(Z, x, y, 'bwi', scomp)
             tot['sidecar'] = tot.get('sidecar', 0) + len(scomp)
             man['tiles'].append([x, y, len(comp), hashlib.sha256(comp).hexdigest()[:16], st['b']])
             for kk in ('b', 'r', 'wp', 'wl', 't'): tot[kk] += st[kk]
@@ -506,9 +504,9 @@ def main():
         if not only and not no_overview:
             ov = sorted({(x >> (Z - ZO), y >> (Z - ZO)) for x, y in tiles})
             for (x, y), comp, rawn in pool.imap_unordered(build_overview, ov):
-                d = os.path.join(out, str(ZO), str(x)); os.makedirs(d, exist_ok=True)
-                open(os.path.join(d, f'{y}.bwo'), 'wb').write(comp)
+                ST.put(ZO, x, y, 'bwo', comp)
                 man['overview'].append([x, y, len(comp), hashlib.sha256(comp).hexdigest()[:16]]); tot['bytes_overview'] = tot.get('bytes_overview', 0) + len(comp)
+    ST.commit()
     man['tiles'].sort(); man['overview'].sort(); man['totals'] = tot; man['heightSources'] = hsc
     man['bakeSeconds'] = round(time.time() - t, 1); man['notes'] = G.get('notes', {})
     man['code'] = hashlib.sha256(open(os.path.abspath(__file__), 'rb').read()).hexdigest()[:16]

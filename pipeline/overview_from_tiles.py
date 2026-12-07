@@ -20,6 +20,12 @@ def to65(h):
     a = h[r0][:, r0] * (1 - f)[None, :] + h[r0][:, r0 + 1] * f[None, :]; b = h[r0 + 1][:, r0] * (1 - f)[None, :] + h[r0 + 1][:, r0 + 1] * f[None, :]
     return a * (1 - f)[:, None] + b * f[:, None]
 
+_ST = {}
+def STORE(out):
+    if out not in _ST:
+        from store import Store; _ST[out] = Store(out)
+    return _ST[out]
+
 def build(args):
     out, x, y = args
     tb = tile_bounds(x, y, ZO); lon0, lat0 = (tb[0] + tb[2]) / 2, (tb[1] + tb[3]) / 2; EM, NM = frame(lat0)
@@ -28,8 +34,8 @@ def build(args):
     cw = (tb[2] - tb[0]) / n; ch = (tb[3] - tb[1]) / n; roads = []; water = []; got = 0
     for i in range(S):
         for j in range(S):
-            cx, cy = x * S + i, y * S + j; p = os.path.join(out, str(Z), str(cx), f'{cy}.bwt')
-            if not os.path.exists(p): continue
+            cx, cy = x * S + i, y * S + j; p = STORE(out).get(Z, cx, cy, 'bwt')
+            if p is None: continue
             t = decode(p, trees=False); got += 1; cEM, cNM = frame(t['lat0'])
             H[j * 64:(j + 1) * 64 + 1, i * 64:(i + 1) * 64 + 1] = to65(t['height']); LCm[j * 32:(j + 1) * 32, i * 32:(i + 1) * 32] = t['landcover']
             def ll(a): return np.stack([t['lon0'] + a[:, 0] / cEM, t['lat0'] + a[:, 1] / cNM], 1)
@@ -70,19 +76,16 @@ def build(args):
             if p.area * EM * NM >= 2000 and len(p.exterior.coords) >= 4: wp.append(m(np.asarray(p.exterior.coords[:-1])))
     w.p('H', len(wp))
     for q in wp: w.p('H', len(q)); w.raw(q.tobytes())
-    comp = zlib.compress(bytes(w.b), 9); d = os.path.join(out, str(ZO), str(x)); os.makedirs(d, exist_ok=True)
-    fp = os.path.join(d, f'{y}.bwo'); open(fp + '.tmp', 'wb').write(comp); os.replace(fp + '.tmp', fp)
-    return [x, y, len(comp), hashlib.sha256(comp).hexdigest()[:16]]
+    comp = zlib.compress(bytes(w.b), 9)
+    return [x, y, len(comp), hashlib.sha256(comp).hexdigest()[:16]], comp
 
 if __name__ == '__main__':
     out = sys.argv[1]; procs = int(sys.argv[2]) if len(sys.argv) > 2 else os.cpu_count()
-    parents = set()
-    for xs in os.listdir(os.path.join(out, str(Z))):
-        for f in os.listdir(os.path.join(out, str(Z), xs)):
-            if f.endswith('.bwt'): parents.add((int(xs) // S, int(f[:-4]) // S))
+    st = STORE(out); parents = {(x // S, y // S) for x, y in st.keys(Z, 'bwt')}
     res = []
     with Pool(procs) as p:
-        for r in p.imap_unordered(build, [(out, x, y) for x, y in sorted(parents)]):
-            if r: res.append(r)
+        for r in p.imap_unordered(build, [(out, x, y) for x, y in sorted(parents)], chunksize=4):
+            if r: res.append(r[0]); st.put(ZO, r[0][0], r[0][1], 'bwo', r[1])
+    st.commit()
     res.sort(); json.dump(res, open(os.path.join(out, 'manifest-overview.json'), 'w'))
     print('overview tiles', len(res), 'bytes', sum(r[2] for r in res))
