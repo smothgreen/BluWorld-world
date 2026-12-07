@@ -66,6 +66,15 @@ def fetch_dem(need):
     with ThreadPoolExecutor(6) as ex: got = sum(ex.map(_dem_one, sorted(need)))   # USGS serves ~10 MB/s per stream
     return got, round(time.time() - t)
 
+MAXCELLS = 40
+def make_batches(us):
+    us = sorted(us, key=lambda u: (u['bbox'][0] + u['bbox'][2]) / 2); out = [[]]; cur = set()
+    for u in us:
+        c = cells([u])
+        if out[-1] and len(cur | c) > MAXCELLS: out.append([]); cur = set()
+        out[-1].append(u); cur |= c
+    return out
+
 def evict(keep):
     for f in os.listdir(dem):
         if (f.endswith('.tif') and f[8:-4] not in keep) or f.endswith('.part'): os.remove(os.path.join(dem, f))
@@ -102,16 +111,23 @@ for k, st in [(k, st) for _ in range(2) for k, st in enumerate(states)]:   # sec
     if not os.path.exists(os.path.join(root, st, 'counties', 'index.json')): log('skip', st, 'no counties'); continue
     t0 = time.time(); udir, us = units(st); need = cells(us)
     nxt = next((s for s in states[k + 1:] if not os.path.exists(os.path.join(pub, s, 'DONE.json'))), None)
-    keep = need | (cells(units(nxt)[1]) if nxt else set()); evict(keep)
-    got, dt = fetch_dem(need); log(st, 'units', len(us), 'dem cells', len(need), 'downloaded', got, 'in', dt, 's')
     out = os.path.join(work, st, 'out'); data = os.path.join(work, st, 'data'); os.makedirs(out, exist_ok=True)
     env = dict(os.environ, BW_PACK='1', BW_DROP_DATA='1')
-    pre = threading.Thread(target=fetch_dem, args=(cells(units(nxt)[1]) - need,), daemon=True) if nxt else None
-    if pre: pre.start()
-    subprocess.run([sys.executable, '-I', os.path.join(HERE, 'run_state.py'), udir, data, dem, out, '--jobs', jobs], env=env)
+    batches = make_batches(us)   # big states (Texas needs ~150 DEM cells, ~45 GB) go in longitude bands of <= MAXCELLS cells
+    for bi, batch in enumerate(batches):
+        todo = [u for u in batch if not os.path.exists(os.path.join(out, f"manifest-{u['slug']}.json"))]
+        if not todo: continue
+        bneed = cells(batch); last = bi == len(batches) - 1
+        nfirst = cells(make_batches(units(nxt)[1])[0]) if (nxt and last) else (cells(batches[bi + 1]) if not last else set())
+        evict(bneed | nfirst)
+        got, dt = fetch_dem(bneed); log(st, 'batch', bi + 1, 'of', len(batches), 'units', len(batch), 'dem cells', len(bneed), 'downloaded', got, 'in', dt, 's')
+        pre = None
+        if len(bneed | nfirst) <= MAXCELLS * 1.6:   # prefetch the next batch/state only when both fit on disk together
+            pre = threading.Thread(target=fetch_dem, args=(nfirst - bneed,), daemon=True); pre.start()
+        subprocess.run([sys.executable, '-I', os.path.join(HERE, 'run_state.py'), udir, data, dem, out, '--jobs', jobs, '--only', ','.join(u['slug'] for u in todo)], env=env)
+        if pre: pre.join()
     fails = [l for l in open(os.path.join(out, 'run.log')) if ' FAIL' in l] if os.path.exists(os.path.join(out, 'run.log')) else []
     missing = [u['slug'] for u in us if not os.path.exists(os.path.join(out, f"manifest-{u['slug']}.json"))]
-    if pre: pre.join()
     if missing: log(st, 'INCOMPLETE', len(missing), 'units missing, e.g.', missing[:5]); continue
     if fin: fin.join()
     fin = threading.Thread(target=finish_safe, args=(st, out, us, need, t0, done, env)); fin.st = st; fin.start()

@@ -223,7 +223,9 @@ def split_big(items, bb, maxv=1500, cell=0.02):
         gx = np.arange(math.floor(x0 / cell) * cell, x1, cell); gy = np.arange(math.floor(y0 / cell) * cell, y1, cell)
         for a in gx:
             for b in gy:
-                piece = shapely.clip_by_rect(g, a, b, a + cell, b + cell)
+                try: piece = shapely.clip_by_rect(g, a, b, a + cell, b + cell)
+                except shapely.errors.GEOSException:   # degenerate rings in some coastal land cover (Terrebonne Parish)
+                    piece = shapely.make_valid(g).intersection(box(a, b, a + cell, b + cell))
                 for p_ in polys_of(piece):
                     if not p_.is_empty and p_.area > 0: out.append((p_, v))
     return out
