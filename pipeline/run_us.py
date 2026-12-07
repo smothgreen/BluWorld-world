@@ -67,6 +67,20 @@ def fetch_dem(need):
     with ThreadPoolExecutor(6) as ex: got = sum(ex.map(_dem_one, sorted(need)))   # USGS serves ~10 MB/s per stream
     return got, round(time.time() - t)
 
+def split_units(st, udir, slugs, step=0.25):
+    idxp = os.path.join(udir, 'counties', 'index.json'); idx = json.load(open(idxp)); keep = []
+    for u in idx:
+        if u['slug'] not in slugs: keep.append(u); continue
+        g = shape(json.load(open(os.path.join(udir, 'counties', u['slug'] + '.geojson')))['geometry']); x0, y0, x1, y1 = g.bounds; i = 0
+        for a in range(math.ceil((x1 - x0) / step)):
+            for b in range(math.ceil((y1 - y0) / step)):
+                p = g.intersection(box(x0 + a * step, y0 + b * step, x0 + (a + 1) * step, y0 + (b + 1) * step))
+                if p.is_empty or p.area < 1e-7: continue
+                sl = f"{u['slug']}-p{i}"; i += 1
+                json.dump({"type": "Feature", "properties": {"name": u['name']}, "geometry": mapping(p)}, open(os.path.join(udir, 'counties', sl + '.geojson'), 'w'))
+                keep.append(dict(slug=sl, name=u['name'], bbox=list(p.bounds), area=p.area))
+    json.dump(keep, open(idxp, 'w')); return keep
+
 MAXCELLS = 30   # ~9 GB of DEM at a time; local disk also holds unsynced output
 def make_batches(us):
     us = sorted(us, key=lambda u: (u['bbox'][0] + u['bbox'][2]) / 2); out = [[]]; cur = set()
@@ -129,8 +143,13 @@ for k, st in [(k, st) for _ in range(2) for k, st in enumerate(states)]:   # sec
             pre = threading.Thread(target=fetch_dem, args=(nfirst - bneed,), daemon=True); pre.start()
         subprocess.run([sys.executable, '-I', os.path.join(HERE, 'run_state.py'), udir, data, dem, out, '--jobs', jobs, '--only', ','.join(u['slug'] for u in todo)], env=env)
         if pre: pre.join()
-    fails = [l for l in open(os.path.join(out, 'run.log')) if ' FAIL' in l] if os.path.exists(os.path.join(out, 'run.log')) else []
     missing = [u['slug'] for u in us if not os.path.exists(os.path.join(out, f"manifest-{u['slug']}.json"))]
+    if missing:   # still failing alone (Cook, Harris: millions of buildings): cut into 0.25-degree pieces and bake those
+        us = split_units(st, udir, missing)
+        todo = [u for u in us if not os.path.exists(os.path.join(out, f"manifest-{u['slug']}.json"))]
+        bneed = cells(todo); evict(bneed); fetch_dem(bneed); log(st, 'split', missing, 'into', len(todo), 'pieces')
+        subprocess.run([sys.executable, '-I', os.path.join(HERE, 'run_state.py'), udir, data, dem, out, '--jobs', '2', '--only', ','.join(u['slug'] for u in todo)], env=env)
+        missing = [u['slug'] for u in us if not os.path.exists(os.path.join(out, f"manifest-{u['slug']}.json"))]
     if missing: log(st, 'INCOMPLETE', len(missing), 'units missing, e.g.', missing[:5]); continue
     if fin: fin.join()
     fin = threading.Thread(target=finish_safe, args=(st, out, us, need, t0, done, env)); fin.st = st; fin.start()
