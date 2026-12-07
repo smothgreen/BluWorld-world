@@ -68,7 +68,7 @@ def evict(keep):
     for f in os.listdir(dem):
         if (f.endswith('.tif') and f[8:-4] not in keep) or f.endswith('.part'): os.remove(os.path.join(dem, f))
 
-for k, st in enumerate(states):
+for k, st in [(k, st) for _ in range(2) for k, st in enumerate(states)]:   # second pass picks up incomplete states
     done = os.path.join(pub, st, 'DONE.json')
     if os.path.exists(done): continue
     if not os.path.exists(os.path.join(root, st, 'counties', 'index.json')): log('skip', st, 'no counties'); continue

@@ -52,4 +52,9 @@ def safe(c):
     try: one(c)
     except Exception as e: log('FAIL', c['slug'], repr(e)[:400])
 with ThreadPoolExecutor(jobs) as ex: list(ex.map(safe, sorted(idx, key=lambda c: -c['area'])))
+# second chance, one at a time: big metro counties (Cook, Los Angeles) can run out of memory next to three other bakes
+left = [c for c in idx if not os.path.exists(os.path.join(out, f"manifest-{c['slug']}.json")) and (not only or c['slug'] in only)]
+if left and jobs > 1:
+    log('retrying alone', len(left), [c['slug'] for c in left][:10]); jobs = 1
+    for c in left: safe(c)
 log('state pass finished')
