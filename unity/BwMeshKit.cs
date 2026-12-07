@@ -175,6 +175,12 @@ namespace BluWorld.World
         public static void Building(BwTile t, Xf x, BwMeshData m, BwBuilding b)
         {
             if (b.Rings.Count == 0 || b.Rings[0].Length < 6) return;
+            var set = BwStyleSet.Current;
+            if (set != null)
+            {
+                var st = set.Resolve(b, Math.Abs(Area(b.Rings[0])), t.Lon0, t.Lat0);
+                if (st != null) { StyledBuilding(t, x, m, b, st); return; }
+            }
             float g = t.HMin + b.Base; float top = g + Math.Max(b.Height, 2.5f); float bottom = g + b.MinHeight - (b.MinHeight > 0 ? 0 : 0.5f);
             var wall = WallColor(b);
             float roofH = 0; float[] ridge = null;
@@ -199,6 +205,103 @@ namespace BluWorld.World
             }
             if (ridge == null) { Flat(m, x, b.Rings, eave, Pick(RoofFlat, b.Seed >> 5), BwMeshData.Roofs); return; }
             PitchedRoof(m, x, b.Rings[0], ridge, eave, roofH, Pick(RoofDark, b.Seed >> 5), b.Roof == 3);
+        }
+
+        // ---------------- styled buildings (styles/building-styles.json) ----------------
+        struct Band { public float Z0, Z1; public C4 Col; public bool Plain; }
+
+        static void StyledBuilding(BwTile t, Xf x, BwMeshData m, BwBuilding b, BwStyle s)
+        {
+            float g = t.HMin + b.Base, H = Math.Max(b.Height, 2.5f), top = g + H;
+            float bottom = g + b.MinHeight - (b.MinHeight > 0 ? 0 : 0.5f);
+            var wall = s.Walls[b.Seed % (uint)s.Walls.Length]; var roof = s.Roof[(b.Seed >> 5) % (uint)s.Roof.Length];
+            float cx, cy; Centroid(b.Rings[0], out cx, out cy);
+
+            // Facade bands over the whole height: solid ground floor, floor-by-floor window/spandrel strips, crown.
+            var bands = new List<Band>();
+            float crownZ = s.CrownHeight > 0 ? top - H * s.CrownHeight : top;
+            float gf = Math.Min(bottom + s.GroundFloor, crownZ);
+            if (gf > bottom) bands.Add(new Band { Z0 = bottom, Z1 = gf, Col = wall });
+            if (s.HasWindows && crownZ - gf > s.FloorHeight)
+            {
+                int n = (int)((crownZ - gf) / s.FloorHeight); if (n > s.MaxBands) n = Math.Max(1, s.MaxBands);
+                float fh = (crownZ - gf) / n, wz = fh * Math.Max(0.05f, Math.Min(0.95f, s.WindowShare));
+                for (int i = 0; i < n; i++)
+                {
+                    float z = gf + i * fh;
+                    bands.Add(new Band { Z0 = z, Z1 = z + fh - wz, Col = wall });
+                    bands.Add(new Band { Z0 = z + fh - wz, Z1 = z + fh, Col = s.Windows });
+                }
+            }
+            else if (crownZ > gf) bands.Add(new Band { Z0 = gf, Z1 = crownZ, Col = wall });
+            if (top > crownZ) bands.Add(new Band { Z0 = crownZ, Z1 = top, Col = s.CrownColor });
+
+            // Setbacks: the footprint shrinks toward its centroid at each break.
+            float z0 = bottom, k = 1f;
+            foreach (var sb in s.Setbacks)
+            {
+                if (sb.At <= 0 || sb.At >= 1 || sb.Inset <= 0) continue;
+                float zc = g + H * sb.At; if (zc < z0 + 3f || zc > top - 3f) continue;
+                var rs = Scaled(b.Rings, cx, cy, k);
+                StyledWalls(m, x, rs, z0, zc, bands, wall);
+                k *= 1f - Math.Min(0.6f, sb.Inset);
+                Flat(m, x, rs, zc, roof, BwMeshData.Roofs);   // ledge
+                z0 = zc;
+            }
+            var topRings = Scaled(b.Rings, cx, cy, k);
+            StyledWalls(m, x, topRings, z0, top, bands, wall);
+            Flat(m, x, topRings, top, roof, BwMeshData.Roofs);
+
+            if (s.RoofBoxScale > 0 && s.RoofBoxHeight > 0 && H > 12f)
+            {
+                var box = Scaled(new List<float[]> { b.Rings[0] }, cx, cy, k * s.RoofBoxScale);
+                var one = new List<Band> { new Band { Z0 = top, Z1 = top + s.RoofBoxHeight, Col = s.RoofBoxColor } };
+                StyledWalls(m, x, box, top, top + s.RoofBoxHeight, one, s.RoofBoxColor);
+                Flat(m, x, box, top + s.RoofBoxHeight, Shade(s.RoofBoxColor, 0.9f), BwMeshData.Roofs);
+            }
+        }
+
+        static void StyledWalls(BwMeshData m, Xf x, List<float[]> rings, float z0, float z1, List<Band> bands, C4 wall)
+        {
+            for (int k = 0; k < rings.Count; k++)
+            {
+                var r = rings[k]; int n = r.Length / 2; bool flip = k == 0 ? Area(r) > 0 : Area(r) <= 0;
+                for (int i = 0; i < n; i++)
+                {
+                    int j = (i + 1) % n; float ax = r[2 * i], ay = r[2 * i + 1], bx = r[2 * j], by = r[2 * j + 1];
+                    float dx = bx - ax, dy = by - ay; float len = (float)Math.Sqrt(dx * dx + dy * dy); if (len < 0.05f) continue;
+                    float light = 0.82f + 0.18f * (flip ? -dy : dy) / len;
+                    if (len < 2f) { WallQuad(m, x, ax, ay, bx, by, z0, z1, Shade(wall, light), flip); continue; }   // slivers stay plain
+                    foreach (var bd in bands)
+                    {
+                        float a = Math.Max(bd.Z0, z0), c = Math.Min(bd.Z1, z1); if (c - a < 0.01f) continue;
+                        WallQuad(m, x, ax, ay, bx, by, a, c, Shade(bd.Col, light), flip);
+                    }
+                }
+            }
+        }
+
+        static void WallQuad(BwMeshData m, Xf x, float ax, float ay, float bx, float by, float za, float zb, C4 c, bool flip)
+        {
+            int v0 = m.Add(x.P(ax, ay, za), c), v1 = m.Add(x.P(bx, by, za), c), v2 = m.Add(x.P(bx, by, zb), c), v3 = m.Add(x.P(ax, ay, zb), c);
+            if (flip) { m.Tri(BwMeshData.Walls, v0, v2, v1); m.Tri(BwMeshData.Walls, v0, v3, v2); }
+            else { m.Tri(BwMeshData.Walls, v0, v1, v2); m.Tri(BwMeshData.Walls, v0, v2, v3); }
+        }
+
+        static List<float[]> Scaled(List<float[]> rings, float cx, float cy, float k)
+        {
+            if (k == 1f) return rings;
+            var o = new List<float[]>(rings.Count);
+            foreach (var r in rings) { var q = new float[r.Length]; for (int i = 0; i < r.Length; i += 2) { q[i] = cx + (r[i] - cx) * k; q[i + 1] = cy + (r[i + 1] - cy) * k; } o.Add(q); }
+            return o;
+        }
+
+        static void Centroid(float[] r, out float cx, out float cy)
+        {
+            double a = 0, sx = 0, sy = 0; int n = r.Length / 2;
+            for (int i = 0; i < n; i++) { int j = (i + 1) % n; double c = (double)r[2 * i] * r[2 * j + 1] - (double)r[2 * j] * r[2 * i + 1]; a += c; sx += (r[2 * i] + r[2 * j]) * c; sy += (r[2 * i + 1] + r[2 * j + 1]) * c; }
+            if (Math.Abs(a) < 1e-6) { cx = r[0]; cy = r[1]; return; }
+            cx = (float)(sx / (3 * a)); cy = (float)(sy / (3 * a));
         }
 
         // ridge = {cx, cy, ux, uy (long axis unit), halfLong, halfShort}

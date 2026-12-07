@@ -1,8 +1,10 @@
 // Headless test: decode BWT1/BWO1 tiles with the Unity reader, build meshes, dump one merged mesh for the offline renderer.
+// BW_STYLES=styles/building-styles.json applies style rules (optional).
 // mono MeshDump.exe <out.bin> <originLon> <originLat> <h0> <tile files...>
 using System; using System.IO; using BluWorld.World;
 class MeshDump {
   static void Main(string[] a) {
+    var sp = Environment.GetEnvironmentVariable("BW_STYLES"); if (!string.IsNullOrEmpty(sp)) BwStyleSet.Current = BwStyleSet.Parse(File.ReadAllText(sp));
     var world = BwFrame.At(double.Parse(a[1]), double.Parse(a[2]), double.Parse(a[3]));
     using (var w = new BinaryWriter(File.Create(a[0]))) {
       long tv = 0, tt = 0, tb = 0, trees = 0; var sw = System.Diagnostics.Stopwatch.StartNew();

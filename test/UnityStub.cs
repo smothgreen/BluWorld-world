@@ -22,9 +22,10 @@ namespace UnityEngine {
   public struct Quaternion { public static Quaternion Euler(float x, float y, float z) { return new Quaternion(); } }
   public struct Matrix4x4 { public static Matrix4x4 TRS(Vector3 p, Quaternion q, Vector3 s) { return new Matrix4x4(); } }
   public static class Mathf { public const float PI = 3.14159265f; public static float Cos(float a) { return 0; } public static float Sin(float a) { return 0; } }
-  public static class Debug { public static void LogWarning(object o) {} }
+  public static class Debug { public static void LogWarning(object o) {} public static void LogError(object o) {} }
   public static class Application { public static string streamingAssetsPath = ""; }
   public static class Graphics { public static void DrawMeshInstanced(Mesh m, int s, Material mat, Matrix4x4[] a, int n, object p, Rendering.ShadowCastingMode c, bool r) {} }
+  public class TextAsset : Object { public string text = ""; }
   public class HeaderAttribute : Attribute { public HeaderAttribute(string s) {} } public class TooltipAttribute : Attribute { public TooltipAttribute(string s) {} }
   namespace Rendering { public enum IndexFormat { UInt16, UInt32 } public enum ShadowCastingMode { Off, On } }
 }

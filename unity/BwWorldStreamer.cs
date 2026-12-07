@@ -35,6 +35,8 @@ namespace BluWorld.World
         [Header("Look")]
         public Material groundMat, wallMat, roofMat, roadMat, waterMat, treeMat;
         public bool drawTrees = true;
+        [Tooltip("styles/building-styles.json: rules that decide how categories of generic buildings look. Empty = built-in look.")]
+        public TextAsset buildingStyles;
         [Header("Floating origin (off inside Madison; needed state-wide)")]
         [Tooltip("When the target is farther than this from the world origin (metres), re-anchor the world frame on it. 0 = off.")]
         public float floatingOriginDistance = 0f;
@@ -60,6 +62,7 @@ namespace BluWorld.World
         void Awake()
         {
             world = BwFrame.At(originLon, originLat, originH0);
+            if (buildingStyles != null) { try { BwStyleSet.Current = BwStyleSet.Parse(buildingStyles.text); } catch (Exception ex) { Debug.LogError("[BwWorld] building styles: " + ex.Message); } }
             if (target == null && Camera.main != null) target = Camera.main.transform;
             var sh = Shader.Find("BluWorld/VertexColorLit");
             if (groundMat == null) groundMat = new Material(sh);
@@ -248,6 +251,14 @@ namespace BluWorld.World
             blob(new Vector3(0.8f, 7.4f, 0.4f), 2.0f, 1.8f, new Color32(84, 126, 60, 255), 7);
             var m = new Mesh { name = "bw_tree" }; m.SetVertices(v); m.SetColors(c); m.SetTriangles(t, 0); m.RecalculateNormals(); m.RecalculateBounds();
             return m;
+        }
+
+        // Swap the style rules at runtime (editor tweak, remote config). Loaded tiles are dropped and rebuild with the new look; no download.
+        public void ApplyStyles(string json)
+        {
+            BwStyleSet.Current = string.IsNullOrEmpty(json) ? null : BwStyleSet.Parse(json);
+            foreach (var e in live.Values) if (e.go != null) { DestroyMeshes(e.go); Destroy(e.go); }
+            live.Clear();
         }
 
         void OnDestroy() { foreach (var e in live.Values) if (e.go != null) { DestroyMeshes(e.go); Destroy(e.go); } live.Clear(); }

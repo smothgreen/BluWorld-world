@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "notes": "Rules are checked top to bottom; the first match decides a building's look. Edit, save, reload: no tile rebuild. Buildings matching no rule keep the built-in look. Colors are hex. Heights in metres. See docs/STYLES.md.",
+  "rules": [
+    {
+      "name": "skyscraper",
+      "match": { "minHeight": 90 },
+      "style": {
+        "walls": ["#8FA3B0", "#7D909E", "#A6B4BC", "#6F8291", "#B9C2C4"],
+        "windows": "#3E5466",
+        "windowShare": 0.62,
+        "floorHeight": 3.9,
+        "groundFloor": 6.0,
+        "maxBands": 48,
+        "setbacks": [ { "at": 0.62, "inset": 0.14 }, { "at": 0.86, "inset": 0.12 } ],
+        "crown": { "height": 0.035, "color": "#2C3A45" },
+        "roofBox": { "scale": 0.45, "height": 4.0, "color": "#5A646C" },
+        "roof": ["#6E7479", "#7C8085"]
+      }
+    },
+    {
+      "name": "highrise",
+      "match": { "minHeight": 45, "maxHeight": 90 },
+      "style": {
+        "walls": ["#B7A890", "#9E8F7B", "#C7BBA4", "#8C969C", "#A8AFB2"],
+        "windows": "#46525C",
+        "windowShare": 0.5,
+        "floorHeight": 3.6,
+        "groundFloor": 5.0,
+        "maxBands": 30,
+        "setbacks": [ { "at": 0.8, "inset": 0.1 } ],
+        "crown": { "height": 0.03, "color": "#5E5A54" },
+        "roofBox": { "scale": 0.4, "height": 3.0, "color": "#6A6C6E" },
+        "roof": ["#8A8A88", "#96948F"]
+      }
+    },
+    {
+      "name": "midrise-downtown",
+      "match": { "minHeight": 18, "maxHeight": 45, "kinds": ["office", "commercial", "hotel", "apartments", "shop", "civic", "generic"] },
+      "style": {
+        "walls": ["#9E5A44", "#8E4F3E", "#C2B095", "#B39E80", "#A87C5E"],
+        "windows": "#4A4E52",
+        "windowShare": 0.42,
+        "floorHeight": 3.5,
+        "groundFloor": 4.5,
+        "maxBands": 14,
+        "crown": { "height": 0.05, "color": "#6B5C50" },
+        "roof": ["#8E8C88", "#9A9690"]
+      }
+    }
+  ]
+}
