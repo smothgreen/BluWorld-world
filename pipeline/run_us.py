@@ -68,25 +68,10 @@ def evict(keep):
     for f in os.listdir(dem):
         if (f.endswith('.tif') and f[8:-4] not in keep) or f.endswith('.part'): os.remove(os.path.join(dem, f))
 
-for k, st in [(k, st) for _ in range(2) for k, st in enumerate(states)]:   # second pass picks up incomplete states
-    done = os.path.join(pub, st, 'DONE.json')
-    if os.path.exists(done): continue
-    if not os.path.exists(os.path.join(root, st, 'counties', 'index.json')): log('skip', st, 'no counties'); continue
-    t0 = time.time(); udir, us = units(st); need = cells(us)
-    nxt = next((s for s in states[k + 1:] if not os.path.exists(os.path.join(pub, s, 'DONE.json'))), None)
-    keep = need | (cells(units(nxt)[1]) if nxt else set()); evict(keep)
-    got, dt = fetch_dem(need); log(st, 'units', len(us), 'dem cells', len(need), 'downloaded', got, 'in', dt, 's')
-    out = os.path.join(work, st, 'out'); data = os.path.join(work, st, 'data'); os.makedirs(out, exist_ok=True)
-    env = dict(os.environ, BW_PACK='1', BW_DROP_DATA='1')
-    pre = threading.Thread(target=fetch_dem, args=(cells(units(nxt)[1]) - need,), daemon=True) if nxt else None
-    if pre: pre.start()
-    subprocess.run([sys.executable, '-I', os.path.join(HERE, 'run_state.py'), udir, data, dem, out, '--jobs', jobs], env=env)
-    fails = [l for l in open(os.path.join(out, 'run.log')) if ' FAIL' in l] if os.path.exists(os.path.join(out, 'run.log')) else []
-    missing = [u['slug'] for u in us if not os.path.exists(os.path.join(out, f"manifest-{u['slug']}.json"))]
-    if pre: pre.join()
-    if missing: log(st, 'INCOMPLETE', len(missing), 'units missing, e.g.', missing[:5]); continue
+def finish(st, out, us, need, t0, done, env):
+    """Overview, publish, clean up. Runs in a thread so the next state can fetch and bake meanwhile."""
     tb = time.time()
-    subprocess.run([sys.executable, '-I', os.path.join(HERE, 'overview_from_tiles.py'), out, '3'], env=env, check=True, capture_output=True)
+    subprocess.run([sys.executable, '-I', os.path.join(HERE, 'overview_from_tiles.py'), out, '2'], env=env, check=True, capture_output=True)
     tov = round(time.time() - tb)
     import sqlite3
     c = sqlite3.connect(os.path.join(out, 'tiles.sqlite')); c.execute('PRAGMA wal_checkpoint(TRUNCATE)')
@@ -102,4 +87,31 @@ for k, st in [(k, st) for _ in range(2) for k, st in enumerate(states)]:   # sec
     json.dump(info, open(done, 'w'), indent=1)
     log(st, 'DONE', json.dumps(info))
     shutil.rmtree(os.path.join(work, st))
+
+def finish_safe(*a):
+    try: finish(*a)
+    except Exception as e: log(a[0], 'FINISH FAILED', repr(e)[:300])
+
+fin = None
+for k, st in [(k, st) for _ in range(2) for k, st in enumerate(states)]:   # second pass picks up incomplete states
+    done = os.path.join(pub, st, 'DONE.json')
+    if fin and fin.st == st: fin.join()
+    if os.path.exists(done): continue
+    if not os.path.exists(os.path.join(root, st, 'counties', 'index.json')): log('skip', st, 'no counties'); continue
+    t0 = time.time(); udir, us = units(st); need = cells(us)
+    nxt = next((s for s in states[k + 1:] if not os.path.exists(os.path.join(pub, s, 'DONE.json'))), None)
+    keep = need | (cells(units(nxt)[1]) if nxt else set()); evict(keep)
+    got, dt = fetch_dem(need); log(st, 'units', len(us), 'dem cells', len(need), 'downloaded', got, 'in', dt, 's')
+    out = os.path.join(work, st, 'out'); data = os.path.join(work, st, 'data'); os.makedirs(out, exist_ok=True)
+    env = dict(os.environ, BW_PACK='1', BW_DROP_DATA='1')
+    pre = threading.Thread(target=fetch_dem, args=(cells(units(nxt)[1]) - need,), daemon=True) if nxt else None
+    if pre: pre.start()
+    subprocess.run([sys.executable, '-I', os.path.join(HERE, 'run_state.py'), udir, data, dem, out, '--jobs', jobs], env=env)
+    fails = [l for l in open(os.path.join(out, 'run.log')) if ' FAIL' in l] if os.path.exists(os.path.join(out, 'run.log')) else []
+    missing = [u['slug'] for u in us if not os.path.exists(os.path.join(out, f"manifest-{u['slug']}.json"))]
+    if pre: pre.join()
+    if missing: log(st, 'INCOMPLETE', len(missing), 'units missing, e.g.', missing[:5]); continue
+    if fin: fin.join()
+    fin = threading.Thread(target=finish_safe, args=(st, out, us, need, t0, done, env)); fin.st = st; fin.start()
+if fin: fin.join()
 log('pass finished')
