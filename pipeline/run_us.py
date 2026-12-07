@@ -51,7 +51,9 @@ def _dem_one(n):
     tmp = f'{f}.{threading.get_ident()}.part'
     for attempt in range(4):
         try:
-            with urllib.request.urlopen(DEM_URL.format(n=n), timeout=120) as r, open(tmp, 'wb') as w: shutil.copyfileobj(r, w, 1 << 22)
+            with urllib.request.urlopen(DEM_URL.format(n=n), timeout=120) as r, open(tmp, 'wb') as w:
+                want = int(r.headers.get('Content-Length') or 0); shutil.copyfileobj(r, w, 1 << 22)
+            if want and os.path.getsize(tmp) != want: raise IOError(f'truncated {n}: {os.path.getsize(tmp)} of {want}')   # a cut stream once left a 365 KB tile
             os.replace(tmp, f); return 1
         except urllib.error.HTTPError as e:
             if e.code == 404: open(f + '.missing', 'w').close(); return 0
