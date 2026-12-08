@@ -10,11 +10,35 @@ kind: 1 = street tile .bwt (z16, x = 16*X + dx, y = 16*Y + dy), 2 = overview .bw
 Sidecars (.bwi, names and ids, only needed on tap) go in a parallel bundle with suffix .bwib, kind 3.
 Env: R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET."""
 import glob, gzip, hashlib, json, os, shutil, sqlite3, struct, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from concurrent.futures import ThreadPoolExecutor
 a = sys.argv[1:]; src, st = a[:2]
 dry = a[a.index('--dry') + 1] if '--dry' in a else None
 prefix = a[a.index('--prefix') + 1] if '--prefix' in a else 'us/v2'
 MERGE = '--no-merge' not in a
+KEYS = set(json.load(open(a[a.index('--keys') + 1]))) if '--keys' in a else None   # only these z12 bundles ("X/Y"), e.g. a border repair
+NOMAN = '--no-manifest' in a   # partial uploads must not replace the state's manifest
+
+import contextlib, fcntl
+@contextlib.contextmanager
+def keylock(key):
+    d = os.environ.get('BW_LOCKS', '/home/user/.bwlocks'); os.makedirs(d, exist_ok=True)
+    f = open(os.path.join(d, '%03d' % (int(hashlib.md5(key.encode()).hexdigest(), 16) % 512)), 'w')
+    try: fcntl.flock(f, fcntl.LOCK_EX); yield
+    finally: fcntl.flock(f, fcntl.LOCK_UN); f.close()
+
+class DictStore:
+    def __init__(self, d): self.d = d
+    def get(self, z, x, y, ext): return self.d.get((z, x, y, ext))
+
+def rebuild_overview(X, Y, ents):
+    """A border bundle holds two states' street tiles; its overview must show both, so rebuild it from the merged tiles."""
+    import overview_from_tiles as ov
+    d = {(16, 16 * X + dx, 16 * Y + dy, 'bwt'): data for k, dx, dy, data in ents if k == 1}
+    key = f'mem-{X}-{Y}'; ov._ST[key] = DictStore(d)
+    try: r = ov.build((key, X, Y))
+    finally: ov._ST.pop(key, None)
+    return r[1] if r else None
 
 def open_pack(src):
     if src.endswith('.sqlite'): return src, None
@@ -56,8 +80,14 @@ def main():
         old = get(key)
         if not old: return ents
         d = {(k, dx, dy): data for k, dx, dy, data in unpack(old)}
+        theirs = {kk for kk in d if kk[0] == 1}
         for k, dx, dy, data in ents: d[(k, dx, dy)] = data
-        return [(k, dx, dy, data) for (k, dx, dy), data in sorted(d.items())]
+        out = [(k, dx, dy, data) for (k, dx, dy), data in sorted(d.items())]
+        if key.endswith('.bwb') and theirs - {(k, dx, dy) for k, dx, dy, _ in ents}:
+            parts = key.split('/'); X, Y = int(parts[-2]), int(parts[-1].split('.')[0])
+            ovb = rebuild_overview(X, Y, out)
+            if ovb: out = [e for e in out if e[0] != 2] + [(2, 0, 0, ovb)]; out.sort(key=lambda e: e[:3])
+        return out
     def put(key, data):
         if dry:
             p = os.path.join(dry, key); os.makedirs(os.path.dirname(p), exist_ok=True); open(p, 'wb').write(data); return
@@ -77,7 +107,10 @@ def main():
         out = {}
         for suf, ents in (('bwb', main_), ('bwib', side)):
             if not ents: continue
-            key = f'{prefix}/12/{X}/{Y}.{suf}'; b = pack(merged(key, ents) if MERGE else ents); put(key, b); out[suf] = [len(b), hashlib.sha256(b).hexdigest()[:16]]
+            key = f'{prefix}/12/{X}/{Y}.{suf}'
+            with keylock(key):   # two uploaders on this machine must not read-merge-write the same border bundle at once
+                b = pack(merged(key, ents) if MERGE else ents); put(key, b)
+            out[suf] = [len(b), hashlib.sha256(b).hexdigest()[:16]]
         return f'{X}/{Y}', out
     t = time.time(); n = 0
     with ThreadPoolExecutor(16) as ex:
@@ -85,7 +118,8 @@ def main():
             man[k] = v; n += 1
             if n % 2000 == 0: print(st, n, '/', len(groups), round(time.time() - t), 's', flush=True)
     body = json.dumps(dict(state=st, format='BWB1', bundles=man), separators=(',', ':')).encode()
-    put(f'{prefix}/manifests/{st}.json', body)
+    if not NOMAN: put(f'{prefix}/manifests/{st}.json', body)
+    else: open(f'/home/user/r2man/partial-{st}-{int(time.time())}.json', 'wb').write(body)
     print(json.dumps(dict(state=st, bundles=len(man), bytes=sum(v.get('bwb', [0])[0] + v.get('bwib', [0])[0] for v in man.values()), seconds=round(time.time() - t))))
     if tmp: shutil.rmtree(tmp)
 
