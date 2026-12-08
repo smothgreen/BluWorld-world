@@ -63,7 +63,9 @@ def main():
     db, tmp = open_pack(src); c = sqlite3.connect(db)
     groups = {}
     for z, x, y, ext in c.execute('SELECT z, x, y, ext FROM t'):
-        key = (x >> 4, y >> 4) if z == 16 else (x, y); groups.setdefault(key, []).append((z, x, y, ext))
+        key = (x >> 4, y >> 4) if z == 16 else (x, y)
+        if KEYS is not None and f'{key[0]}/{key[1]}' not in KEYS: continue
+        groups.setdefault(key, []).append((z, x, y, ext))
     s3 = None
     if not dry:
         import boto3

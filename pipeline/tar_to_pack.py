@@ -10,6 +10,7 @@ with tarfile.open(fileobj=cat.stdout, mode=mode) as tf:
     for m in tf:
         if not m.isfile(): continue
         p = m.name.lstrip('./').split('/')
+        while len(p) > 3 and not p[0].isdigit(): p = p[1:]   # archives with a top folder (wi2/12/x/y.bwo)
         if len(p) != 3 or not p[0].isdigit(): continue
         y, ext = p[2].rsplit('.', 1)
         if ext not in ('bwt', 'bwi', 'bwo'): continue
