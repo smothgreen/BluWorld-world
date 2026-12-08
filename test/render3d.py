@@ -32,7 +32,8 @@ def tree_mesh(tr):
         C.append(np.tile(g, (6, 1)))
     return np.concatenate(V).astype(np.float32), np.concatenate(C).astype(np.uint8), np.concatenate(T)
 
-def render(V, C, T, eye, look, W=1600, H=1000, fov=55.0, png='out.png'):
+def render(V, C, T, eye, look, W=1600, H=1000, fov=55.0, png='out.png', overlay=None):
+    """overlay: triangles whose vertex indices are >= this are drawn last (route ribbons, UI that stays on top)."""
     eye = np.array(eye, float); look = np.array(look, float)
     f = look - eye; f /= np.linalg.norm(f); r = np.cross(f, [0, 1, 0]); r /= np.linalg.norm(r); u = np.cross(r, f)
     # Unity is left-handed (x=E, y=up, z=N); flip x on screen so east stays to the right when looking north
@@ -47,6 +48,8 @@ def render(V, C, T, eye, look, W=1600, H=1000, fov=55.0, png='out.png'):
     depth = z[T].mean(1); import os; f0 = float(os.environ.get("FOG0", 600)); f1 = float(os.environ.get("FOG1", 3500)); fog = np.clip((depth - f0) / f1, 0, 0.75)[:, None]
     col = col * (1 - fog) + np.array([186, 206, 226]) * fog
     order = np.argsort(-depth)
+    if overlay is not None:
+        top = T[:, 0] >= overlay; order = np.concatenate([order[~top[order]], order[top[order]]])
     img = Image.new('RGB', (W, H)); d = ImageDraw.Draw(img)
     for yy in range(H):   # sky gradient
         t = yy / H; d.line([(0, yy), (W, yy)], fill=(int(120 + 80 * t), int(162 + 50 * t), int(214 + 20 * t)))
