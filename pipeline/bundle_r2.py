@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 a = sys.argv[1:]; src, st = a[:2]
 dry = a[a.index('--dry') + 1] if '--dry' in a else None
 prefix = a[a.index('--prefix') + 1] if '--prefix' in a else 'us/v2'
+MERGE = '--no-merge' not in a
 
 def open_pack(src):
     if src.endswith('.sqlite'): return src, None
@@ -21,6 +22,12 @@ def open_pack(src):
     tmp = tempfile.mkdtemp(dir=os.environ.get('BW_TMP', '/home/user')); db = os.path.join(tmp, 'tiles.sqlite')
     import subprocess; subprocess.run(f"cat {' '.join(parts)} | gunzip > {db}", shell=True, check=True)
     return db, tmp
+
+def unpack(b):
+    n = struct.unpack('<H', b[4:6])[0]; out = []
+    for i in range(n):
+        k, dx, dy, o, l = struct.unpack('<BBBII', b[6 + 11 * i:17 + 11 * i]); out.append((k, dx, dy, b[o:o + l]))
+    return out
 
 def pack(entries):
     head = b'BWB1' + struct.pack('<H', len(entries)); off = 6 + 11 * len(entries); idx = b''; body = b''
@@ -39,6 +46,18 @@ def main():
         s3 = boto3.client('s3', endpoint_url=os.environ['R2_ENDPOINT'], aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'],
                           aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY'], region_name='auto')
     bucket = os.environ.get('R2_BUCKET', 'bluworld-tiles'); man = {}
+    def get(key):
+        if dry:
+            p = os.path.join(dry, key); return open(p, 'rb').read() if os.path.exists(p) else None
+        try: return s3.get_object(Bucket=bucket, Key=key)['Body'].read()
+        except s3.exceptions.NoSuchKey: return None
+    def merged(key, ents):
+        # bundles on a state border hold tiles from both states: keep the neighbour's tiles, ours win where both exist
+        old = get(key)
+        if not old: return ents
+        d = {(k, dx, dy): data for k, dx, dy, data in unpack(old)}
+        for k, dx, dy, data in ents: d[(k, dx, dy)] = data
+        return [(k, dx, dy, data) for (k, dx, dy), data in sorted(d.items())]
     def put(key, data):
         if dry:
             p = os.path.join(dry, key); os.makedirs(os.path.dirname(p), exist_ok=True); open(p, 'wb').write(data); return
@@ -58,7 +77,7 @@ def main():
         out = {}
         for suf, ents in (('bwb', main_), ('bwib', side)):
             if not ents: continue
-            b = pack(ents); put(f'{prefix}/12/{X}/{Y}.{suf}', b); out[suf] = [len(b), hashlib.sha256(b).hexdigest()[:16]]
+            key = f'{prefix}/12/{X}/{Y}.{suf}'; b = pack(merged(key, ents) if MERGE else ents); put(key, b); out[suf] = [len(b), hashlib.sha256(b).hexdigest()[:16]]
         return f'{X}/{Y}', out
     t = time.time(); n = 0
     with ThreadPoolExecutor(16) as ex:
