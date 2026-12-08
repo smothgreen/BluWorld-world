@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bake import W, frame, tile_bounds, VERSION, polys_of, RAIL
 from decode import decode
 N = 128
-LEVELS = [(12, 8, 16, lambda c: c <= 3 or c == RAIL, 0.0003, 2e5), (8, 5, 8, lambda c: c <= 1, 0.002, 5e6)]   # child z, parent z, factor, road filter, simplify deg, min water m2
+LEVELS = [(12, 8, 16, lambda c: c <= 3 or c == RAIL, 0.0015, 2e5), (8, 5, 8, lambda c: c <= 1, 0.01, 5e6)]   # child z, parent z, factor, road filter, simplify deg, min water m2
 
 def db(p):
     c = sqlite3.connect(p, timeout=600); c.execute('PRAGMA journal_mode=WAL')
@@ -97,6 +97,7 @@ def build(args):
     lc = np.stack([(blk == k).sum(2) for k in range(16)], 2).argmax(2).astype(np.uint8)
     if not hb.all(): lc = np.where(hb, lc, np.where(land, 0, 1)).astype(np.uint8)
     mh = MH.reshape(N, f, N, f).max((1, 3)); mc = MC.reshape(N, f, N, f).mean((1, 3))
+    mh[:] = 0; mc[:] = 0   # the mesh kit draws no mass boxes below z12; zeros compress to nothing (the z8 urban tint comes from land cover)
     w = W(); w.raw(b'BWO1'); w.p('HBxII', VERSION, pz, x, y); w.p('dd', lon0, lat0); w.p('ff', (tb[2] - tb[0]) * EM, (tb[3] - tb[1]) * NM)
     w.p('fHf', hmin, 129, 0.05); w.raw(hq.tobytes()); w.p('H', N); w.raw(lc.tobytes())
     w.raw(np.clip(np.round(mh * 2), 0, 255).astype(np.uint8).tobytes()); w.raw(np.clip(np.round(mc * 255), 0, 255).astype(np.uint8).tobytes())
@@ -113,7 +114,7 @@ def build(args):
     for code, wd, q in rr: w.p('BBH', code, int(round(wd * 10)), len(q)); w.raw(q.tobytes())
     wp = []
     if water:
-        u = shapely.union_all(water).simplify(lvl[4] / 3)
+        u = shapely.union_all(water).simplify(lvl[4] / 2)
         for p in polys_of(u):
             if p.area * EM * NM >= lvl[5] and len(p.exterior.coords) >= 4: wp.append(m(np.asarray(p.exterior.coords[:-1])))
     wp = wp[:65535]; w.p('H', len(wp))
