@@ -202,7 +202,7 @@ namespace BluWorld.World
         bool Covered(int z, double lon, double lat)
         {
             double fx, fy; BwTile.LonLatToTile(lon, lat, z, out fx, out fy);
-            Entry e; return live.TryGetValue(Key(z, (int)fx, (int)fy), out e) && !e.pending;
+            Entry e; return live.TryGetValue(Key(z, (int)fx, (int)fy), out e) && e.go != null;   // a rendered mesh, not just a finished request (404/offline/error leave the coarser level showing)
         }
 
         bool Excluded(int x, int y)

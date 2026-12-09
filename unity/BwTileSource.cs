@@ -163,7 +163,8 @@ namespace BluWorld.World
                 }
                 if (z < 12)
                 {
-                    if (pack != null) { var b = pack.Get(z, x, y); if (b != null) { Interlocked.Increment(ref PackHits); return Ok(b); } if (HasPackLevel(z)) return Empty(); }
+                    if (pack != null) { var b = pack.Get(z, x, y); if (b != null) { Interlocked.Increment(ref PackHits); return Ok(b); } }
+                    // not in the pack (a partial pack, e.g. Alaska z8 left out): ask the host; a 404 is remembered for the session
                     var d = await Object(z + "/" + x + "/" + y + ".bwo", -1, -1, ct).ConfigureAwait(false);
                     return d == null ? Empty() : Ok(d);
                 }
