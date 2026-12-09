@@ -14,7 +14,7 @@ def open_db(src):
     tmp = None
     if src.startswith('http'):
         tmp = tempfile.mkdtemp(); gz = os.path.join(tmp, 'lod.sqlite.gz')
-        with urllib.request.urlopen(src) as r, open(gz, 'wb') as f: shutil.copyfileobj(r, f)
+        with urllib.request.urlopen(urllib.request.Request(src, headers={'User-Agent': 'bluworld-pipeline/1'})) as r, open(gz, 'wb') as f: shutil.copyfileobj(r, f)
         src = gz
     if src.endswith('.gz'):
         tmp = tmp or tempfile.mkdtemp(); db = os.path.join(tmp, 'lod.sqlite')

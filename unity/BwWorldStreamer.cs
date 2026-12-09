@@ -78,6 +78,8 @@ namespace BluWorld.World
         public int LoadedOverview { get; private set; }
         public int LoadedRegional { get; private set; }
         public float LastCommitMs { get; private set; }
+        /// Tiles requested but not yet built (0 = the area around the target has settled).
+        public int Pending { get { int n = 0; foreach (var e in live.Values) if (e.pending) n++; return n; } }
         public float HeightAboveGround { get; private set; }
         public BwTileSource Source { get { return source; } }
 
