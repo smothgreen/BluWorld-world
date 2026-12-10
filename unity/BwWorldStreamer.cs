@@ -50,9 +50,15 @@ namespace BluWorld.World
         public int skipBuildingTierAtOrAbove = 4;
         [Tooltip("Street tiles whose centre falls inside these world rects (xMin, zMin, xMax, zMax) are left to the Madison streamer.")]
         public List<Vector4> excludeRects = new List<Vector4>();
+        [Tooltip("Also cut the excluded rects out of the z12/z8 overview levels (triangles and trees inside are dropped), so the Madison overview is not drawn over.")]
+        public bool excludeOverviewLevels = true;
+        // M1 fix: the rects are kept in lon/lat (from the start frame) so they stay put across floating-origin shifts and JumpTo.
+        readonly List<double[]> excludeLL = new List<double[]>();
         [Header("Look")]
         public Material groundMat, wallMat, roofMat, roadMat, waterMat, treeMat;
         public bool drawTrees = true;
+        [Tooltip("Street tiles cast shadows. Off saves a shadow pass on phones (M2 heat).")]
+        public bool streetShadows = true;
         [Tooltip("styles/building-styles.json: rules that decide how categories of generic buildings look. Empty = built-in look.")]
         public TextAsset buildingStyles;
         [Header("Floating origin (off inside Madison; needed state-wide)")]
@@ -92,6 +98,7 @@ namespace BluWorld.World
         void Awake()
         {
             world = BwFrame.At(originLon, originLat, originH0);
+            foreach (var r in excludeRects) { double a0, b0, a1, b1; world.ToLonLat(r.x, r.y, out a0, out b0); world.ToLonLat(r.z, r.w, out a1, out b1); excludeLL.Add(new[] { a0, b0, a1, b1 }); }
             if (buildingStyles != null) { try { BwStyleSet.Current = BwStyleSet.Parse(buildingStyles.text); } catch (Exception ex) { Debug.LogError("[BwWorld] building styles: " + ex.Message); } }
             if (target == null && Camera.main != null) target = Camera.main.transform;
             var sh = Shader.Find("BluWorld/VertexColorLit");
@@ -124,8 +131,9 @@ namespace BluWorld.World
         void Update()
         {
             if (target == null) return;
-            if (floatingOriginDistance > 0 && new Vector2(target.position.x, target.position.z).magnitude > floatingOriginDistance) Reanchor(null);
-            Vector3 p = target.position;
+            // M1 fix: the streamer may sit under a parent or at an offset (Madison Root = 6000,0,6000): work in its local space.
+            Vector3 p = TargetLocal;
+            if (floatingOriginDistance > 0 && new Vector2(p.x, p.z).magnitude > floatingOriginDistance) { Reanchor(null); p = TargetLocal; }
             double lon, lat; world.ToLonLat(p.x, p.z, out lon, out lat);
             float g; HeightAboveGround = TryGroundY(lon, lat, out g) ? p.y - g : p.y;
             float hag = HeightAboveGround;
@@ -182,7 +190,7 @@ namespace BluWorld.World
             LoadedStreet = s; LoadedOverview = o; LoadedRegional = r;
             if (drawTrees && street)
                 foreach (var e in live.Values)
-                    if (e.z == 16 && e.trees != null) foreach (var batch in e.trees) Graphics.DrawMeshInstanced(treeMesh, 0, treeMat, batch, batch.Length, null, ShadowCastingMode.Off, false);
+                    if (e.z == 16 && e.trees != null) foreach (var batch in e.trees) Graphics.DrawMeshInstanced(treeMesh, 0, treeMat, batch, batch.Length, null, ShadowCastingMode.Off, false, gameObject.layer);
         }
 
         void Want(int z, double lon, double lat, int r, List<KeyValuePair<long, double>> want, HashSet<long> set, int rank)
@@ -207,18 +215,41 @@ namespace BluWorld.World
             Entry e; return live.TryGetValue(Key(z, (int)fx, (int)fy), out e) && e.go != null;   // a rendered mesh, not just a finished request (404/offline/error leave the coarser level showing)
         }
 
+        Vector3 TargetLocal { get { return transform.InverseTransformPoint(target.position); } set { target.position = transform.TransformPoint(value); } }
+
         bool Excluded(int x, int y)
         {
-            if (excludeRects.Count == 0) return false;
-            double lon, lat, e, n; BwTile.TileCenter(x, y, 16, out lon, out lat); world.ToEN(lon, lat, out e, out n);
-            foreach (var r in excludeRects) if (e >= r.x && e <= r.z && n >= r.y && n <= r.w) return true;
+            if (excludeLL.Count == 0) return false;
+            double lon, lat; BwTile.TileCenter(x, y, 16, out lon, out lat);
+            foreach (var r in excludeLL) if (lon >= r[0] && lon <= r[2] && lat >= r[1] && lat <= r[3]) return true;
             return false;
+        }
+
+        // Drops triangles (by centroid) and trees inside the excluded lon/lat rects, in the frame the mesh was built in.
+        static void CutExcluded(BwMeshData m, BwFrame w, List<double[]> rects)
+        {
+            var en = new List<double[]>();
+            foreach (var r in rects) { double e0, n0, e1, n1; w.ToEN(r[0], r[1], out e0, out n0); w.ToEN(r[2], r[3], out e1, out n1); en.Add(new[] { e0, n0, e1, n1 }); }
+            Func<float, float, bool> inside = (e, n) => { foreach (var r in en) if (e >= r[0] && e <= r[2] && n >= r[1] && n <= r[3]) return true; return false; };
+            for (int s = 0; s < BwMeshData.SubCount; s++)
+            {
+                var t = m.T[s]; var keep = new List<int>(t.Count);
+                for (int i = 0; i + 2 < t.Count; i += 3)
+                {
+                    var a = m.V[t[i]]; var b = m.V[t[i + 1]]; var c = m.V[t[i + 2]];
+                    if (inside((a.x + b.x + c.x) / 3f, (a.z + b.z + c.z) / 3f)) continue;
+                    keep.Add(t[i]); keep.Add(t[i + 1]); keep.Add(t[i + 2]);
+                }
+                t.Clear(); t.AddRange(keep);
+            }
+            for (int i = m.TreePos.Count - 1; i >= 0; i--) if (inside(m.TreePos[i].x, m.TreePos[i].z)) { m.TreePos.RemoveAt(i); m.TreeScale.RemoveAt(i); }
         }
 
         void Launch(long key, int z, int x, int y)
         {
             inflight++;
             var w = world; int skip = skipBuildingTierAtOrAbove, gen = generation; var src = source; var ct = cts.Token;
+            var cut = (excludeLL.Count > 0 && (z == 16 || (excludeOverviewLevels && (z == 12 || z == 8)))) ? new List<double[]>(excludeLL) : null;
             Task.Run(async () =>
             {
                 var res = new Built { key = key, z = z, x = x, y = y, gen = gen };
@@ -232,7 +263,9 @@ namespace BluWorld.World
                         var t = BwTile.Decode(got.Data);
                         if (skip > 0 && t.Buildings != null) t.Buildings.RemoveAll(bb => bb.Tier >= skip);
                         res.mesh = BwMeshKit.Build(t, w);
-                        if (z <= 12) res.ground = t;   // keep overview levels for ground-height lookups (z16 too heavy to keep)
+                        if (cut != null) { CutExcluded(res.mesh, w, cut); if (res.mesh.TriangleCount == 0 && res.mesh.TreePos.Count == 0) res.empty = true; }
+                        if (z <= 12) res.ground = t;   // keep overview levels for ground-height lookups
+                        else res.ground = new BwTile { Magic = t.Magic, Z = t.Z, X = t.X, Y = t.Y, Lon0 = t.Lon0, Lat0 = t.Lat0, WidthM = t.WidthM, HeightM = t.HeightM, HMin = t.HMin, HmN = t.HmN, Height = t.Height };   // M2: z16 keeps only its height grid (ground for the avatar)
                     }
                 }
                 catch (OperationCanceledException) { res.retry = true; res.error = "cancelled"; }
@@ -259,10 +292,10 @@ namespace BluWorld.World
                 mesh.SetTriangles(m.T[s], sub++, false); mats.Add(all[s]);
             }
             mesh.RecalculateBounds(); mesh.RecalculateNormals();
-            var go = new GameObject(mesh.name); go.transform.SetParent(transform, false);
+            var go = new GameObject(mesh.name) { layer = gameObject.layer }; go.transform.SetParent(transform, false);   // M1 fix: tiles take the streamer's layer (host cameras cull by layer)
             go.AddComponent<MeshFilter>().sharedMesh = mesh;
             var mr = go.AddComponent<MeshRenderer>(); mr.sharedMaterials = mats.ToArray();
-            mr.shadowCastingMode = b.z == 16 ? ShadowCastingMode.On : ShadowCastingMode.Off;
+            mr.shadowCastingMode = b.z == 16 && streetShadows ? ShadowCastingMode.On : ShadowCastingMode.Off;
             return go;
         }
 
@@ -275,15 +308,22 @@ namespace BluWorld.World
         public bool LonLatToWorld(double lon, double lat, float above, out Vector3 pos)
         {
             double e, n; world.ToEN(lon, lat, out e, out n); float g; bool ok = TryGroundY(lon, lat, out g);
-            pos = new Vector3((float)e, (ok ? g : 0f) + above, (float)n); return ok;
+            pos = transform.TransformPoint(new Vector3((float)e, (ok ? g : 0f) + above, (float)n)); return ok;   // Unity world space
         }
 
-        public void WorldToLonLat(Vector3 p, out double lon, out double lat) { world.ToLonLat(p.x, p.z, out lon, out lat); }
+        /// Height datum of the current frame (local y = absolute metres - FrameH0).
+        public double FrameH0 { get { return world.H0; } }
+        /// Streamer-local east/north metres <-> lon/lat in the current (possibly re-anchored) frame.
+        public void LonLatToLocalEN(double lon, double lat, out double e, out double n) { world.ToEN(lon, lat, out e, out n); }
+        public void LocalENToLonLat(double e, double n, out double lon, out double lat) { world.ToLonLat(e, n, out lon, out lat); }
 
-        /// Ground height (world y) under a lon/lat from the loaded overview levels (z12 first, then z8, z5).
+        /// Unity world position -> lon/lat.
+        public void WorldToLonLat(Vector3 p, out double lon, out double lat) { p = transform.InverseTransformPoint(p); world.ToLonLat(p.x, p.z, out lon, out lat); }
+
+        /// Ground height (streamer-local y) under a lon/lat from the finest loaded level (z16 street ground first, then z12, z8, z5).
         public bool TryGroundY(double lon, double lat, out float y)
         {
-            for (int li = 1; li < Zooms.Length; li++)
+            for (int li = 0; li < Zooms.Length; li++)
             {
                 int z = Zooms[li]; double fx, fy; BwTile.LonLatToTile(lon, lat, z, out fx, out fy);
                 Entry e; if (!live.TryGetValue(Key(z, (int)fx, (int)fy), out e) || e.ground == null || e.ground.Height == null) continue;
@@ -301,7 +341,7 @@ namespace BluWorld.World
         {
             if (target == null) return;
             Reanchor(new[] { lon, lat });
-            target.position = new Vector3(0, target.position.y, 0);
+            TargetLocal = new Vector3(0, TargetLocal.y, 0);
         }
 
         // Re-anchor the world frame on the target (or on `at`). The frame is linear in lon/lat, so old -> new is exact:
@@ -310,7 +350,7 @@ namespace BluWorld.World
         void Reanchor(double[] at)
         {
             double lon, lat;
-            if (at != null) { lon = at[0]; lat = at[1]; } else world.ToLonLat(target.position.x, target.position.z, out lon, out lat);
+            if (at != null) { lon = at[0]; lat = at[1]; } else { var tl = TargetLocal; world.ToLonLat(tl.x, tl.z, out lon, out lat); }
             var nw = BwFrame.At(lon, lat, world.H0); var ow = world;
             float sx = (float)(nw.EM / ow.EM), sz = (float)(nw.NM / ow.NM);
             float tx = (float)((ow.Lon0 - nw.Lon0) * nw.EM), tz = (float)((ow.Lat0 - nw.Lat0) * nw.NM);
@@ -325,7 +365,7 @@ namespace BluWorld.World
                     e.trees = TreeBatches(e.treePos, e.treeScale);
                 }
             }
-            target.position = map(target.position);
+            TargetLocal = map(TargetLocal);
             // tiles still building use the old frame: forget them so they rebuild in the new one (results are dropped by generation)
             generation++;
             var stale = new List<long>(); foreach (var kv in live) if (kv.Value.pending) stale.Add(kv.Key);
@@ -336,14 +376,14 @@ namespace BluWorld.World
         Matrix4x4[][] TreeBatches(List<V3> pos, List<float> scale)
         {
             int n = pos.Count; if (n == 0) return null;
-            var batches = new List<Matrix4x4[]>();
+            var batches = new List<Matrix4x4[]>(); var l2w = transform.localToWorldMatrix;   // M1 fix: instanced matrices are world space
             for (int i = 0; i < n; i += 1023)
             {
                 int k = Math.Min(1023, n - i); var a = new Matrix4x4[k];
                 for (int j = 0; j < k; j++)
                 {
                     var p = pos[i + j]; float s = scale[i + j];
-                    a[j] = Matrix4x4.TRS(new Vector3(p.x, p.y, p.z), Quaternion.Euler(0, (i + j) * 47 % 360, 0), new Vector3(s, s, s));
+                    a[j] = l2w * Matrix4x4.TRS(new Vector3(p.x, p.y, p.z), Quaternion.Euler(0, (i + j) * 47 % 360, 0), new Vector3(s, s, s));
                 }
                 batches.Add(a);
             }

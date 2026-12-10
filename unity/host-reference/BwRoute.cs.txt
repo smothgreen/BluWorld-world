@@ -1,0 +1,132 @@
+// BwRoute: M6 navigation ribbon on the 3D map ("bluworld.map.route/1"). Native plans the route (MKDirections), owns the next step,
+// ETA, arrival and cancel; Unity only draws the polyline it is given, draped on the terrain, and warms the street tiles along it.
+// The ribbon is rebuilt in the streamer's current frame every second, so it follows floating-origin re-anchors and ground that
+// refines as tiles arrive. Inside the crafted Madison world it sits on whichever ground is higher (Madison or national).
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using UnityEngine;
+using BluWorld.MadisonLab;
+
+namespace BluWorld.World
+{
+    public sealed class BwRoute : MonoBehaviour
+    {
+        public const string Schema = "bluworld.map.route/1";
+        [Serializable] public sealed class RouteJson
+        {
+            public string schema, routeId, mode, destType, destId; public bool active;
+            public double[] lats, lons; public float distanceM, etaS;
+        }
+
+        public BwWorldStreamer Streamer;
+        public static string RouteId = "", Mode = ""; public static int Points, Prefetched, PrefetchHits; public static float LengthM; public static bool Active;
+        double[] lats, lons; Mesh mesh; GameObject go; Material mat; float nextBuild; CancellationTokenSource cts;
+        readonly List<Vector3> v = new List<Vector3>(); readonly List<int> t = new List<int>(); readonly List<Color32> c = new List<Color32>();
+
+        public void Apply(string json)
+        {
+            RouteJson r;
+            try { r = JsonUtility.FromJson<RouteJson>(json); } catch (Exception e) { Log("ROUTE bad json " + e.Message); return; }
+            if (r == null || r.schema != Schema) { Log("ROUTE wrong schema"); return; }
+            if (!r.active || r.lats == null || r.lons == null || r.lats.Length < 2 || r.lats.Length != r.lons.Length) { Clear("cancelled by host"); return; }
+            lats = r.lats; lons = r.lons; RouteId = r.routeId ?? ""; Mode = r.mode ?? "walking"; Points = lats.Length; Active = true; LengthM = 0;
+            for (int i = 1; i < lats.Length; i++) LengthM += Dist(lats[i - 1], lons[i - 1], lats[i], lons[i]);
+            Log("ROUTE set id=" + RouteId + " mode=" + Mode + " points=" + Points + " length=" + LengthM.ToString("F0") + " m eta=" + r.etaS.ToString("F0") + " s");
+            Ensure(); nextBuild = 0;
+            if (cts != null) cts.Cancel(); cts = new CancellationTokenSource(); Prefetch(cts.Token);
+        }
+
+        public void Clear(string why)
+        {
+            Active = false; lats = lons = null; if (go != null) go.SetActive(false); if (cts != null) cts.Cancel();
+            Log("ROUTE cleared (" + why + ")");
+        }
+
+        static float Dist(double la0, double lo0, double la1, double lo1)
+        {
+            double de = (lo1 - lo0) * 111320.0 * Math.Cos(la0 * Math.PI / 180), dn = (la1 - la0) * 110540.0; return (float)Math.Sqrt(de * de + dn * dn);
+        }
+
+        void Ensure()
+        {
+            if (go != null) { go.SetActive(true); return; }
+            go = new GameObject("Route ribbon (national)") { layer = gameObject.layer }; go.transform.SetParent(transform, false);
+            mesh = new Mesh { name = "bw-route", indexFormat = UnityEngine.Rendering.IndexFormat.UInt32 }; mesh.MarkDynamic();
+            go.AddComponent<MeshFilter>().sharedMesh = mesh; var mr = go.AddComponent<MeshRenderer>();
+            mat = new Material(Shader.Find("Sprites/Default")); mr.sharedMaterial = mat; mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        }
+
+        void LateUpdate()
+        {
+            if (!Active || Streamer == null || Time.unscaledTime < nextBuild) return;
+            nextBuild = Time.unscaledTime + 1f; Build();
+        }
+
+        // Resample every ~4 m, drape on the finest loaded ground, width grows with camera distance so it stays readable from above.
+        void Build()
+        {
+            v.Clear(); t.Clear(); c.Clear();
+            var cam = Camera.main; float camD = cam != null ? Vector3.Distance(cam.transform.position, MadisonAdamZoom.Instance != null ? MadisonAdamZoom.Instance.AdamWorld : cam.transform.position) : 50f;
+            float w = Mathf.Clamp(camD * .03f, 2.2f, 60f) * .5f, lift = Mathf.Clamp(camD * .004f, .35f, 8f);
+            var pts = new List<Vector3>();
+            for (int i = 0; i + 1 < lats.Length; i++)
+            {
+                float L = Dist(lats[i], lons[i], lats[i + 1], lons[i + 1]); int n = Mathf.Max(1, Mathf.CeilToInt(L / 4f)); if (pts.Count > 20000) break;
+                for (int k = 0; k < n; k++) pts.Add(Point(lats[i] + (lats[i + 1] - lats[i]) * k / n, lons[i] + (lons[i + 1] - lons[i]) * k / n, lift));
+            }
+            pts.Add(Point(lats[lats.Length - 1], lons[lons.Length - 1], lift));
+            var col = Mode == "driving" ? new Color32(80, 150, 255, 235) : new Color32(40, 220, 255, 235);
+            for (int i = 0; i < pts.Count; i++)
+            {
+                var a = pts[Mathf.Max(0, i - 1)]; var b = pts[Mathf.Min(pts.Count - 1, i + 1)]; var d = b - a; d.y = 0; if (d.sqrMagnitude < 1e-6f) d = Vector3.forward;
+                var side = new Vector3(d.z, 0, -d.x).normalized * w;
+                v.Add(pts[i] - side); v.Add(pts[i] + side); c.Add(col); c.Add(col);
+                if (i > 0) { int o = v.Count - 4; t.AddRange(new[] { o, o + 1, o + 2, o + 1, o + 3, o + 2, o + 2, o + 1, o, o + 2, o + 3, o + 1 }); }
+            }
+            mesh.Clear(); mesh.SetVertices(v); mesh.SetColors(c); mesh.SetTriangles(t, 0); mesh.RecalculateBounds();
+        }
+
+        Vector3 Point(double lat, double lon, float lift)
+        {
+            double e, n; Streamer.LonLatToLocalEN(lon, lat, out e, out n); float g;
+            float y = Streamer.TryGroundY(lon, lat, out g) ? g : 0f;
+            if (!BwNationalHost.Away && MadisonOverview.HeightAt != null) { float m = MadisonOverview.HeightAt((float)e, (float)n); if (!float.IsNaN(m)) y = Mathf.Max(y, m); }
+            return new Vector3((float)e, y + lift, (float)n);
+        }
+
+        // Warm the on-disk tile cache along the route (street tiles, nearest first, 2 at a time) so following it never waits on the network.
+        async void Prefetch(CancellationToken ct)
+        {
+            var src = Streamer != null ? Streamer.Source : null; if (src == null || lats == null) return;
+            var seen = new HashSet<long>(); var order = new List<int[]>(); Prefetched = PrefetchHits = 0;
+            for (int i = 0; i + 1 < lats.Length && order.Count < 400; i++)
+            {
+                float L = Dist(lats[i], lons[i], lats[i + 1], lons[i + 1]); int n = Mathf.Max(1, Mathf.CeilToInt(L / 150f));
+                for (int k = 0; k <= n; k++)
+                {
+                    double fx, fy; BwTile.LonLatToTile(lons[i] + (lons[i + 1] - lons[i]) * k / n, lats[i] + (lats[i + 1] - lats[i]) * k / n, 16, out fx, out fy);
+                    long key = ((long)(int)fx << 32) | (uint)(int)fy; if (seen.Add(key)) order.Add(new[] { (int)fx, (int)fy });
+                }
+            }
+            float t0 = Time.realtimeSinceStartup; int h0 = src.CacheHits;
+            try
+            {
+                for (int i = 0; i < order.Count; i += 2)
+                {
+                    var a = src.GetTile(16, order[i][0], order[i][1], ct);
+                    var b = i + 1 < order.Count ? src.GetTile(16, order[i + 1][0], order[i + 1][1], ct) : Task.FromResult(default(BwTileSource.Result));
+                    await Task.WhenAll(a, b); Prefetched += i + 1 < order.Count ? 2 : 1;
+                }
+                PrefetchHits = src.CacheHits - h0;
+                Log("ROUTE prefetched " + Prefetched + " street tiles along the route in " + (Time.realtimeSinceStartup - t0).ToString("F1") + " s (" + PrefetchHits + " already cached)");
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception e) { Log("ROUTE prefetch stopped: " + e.Message); }
+        }
+
+        void OnDestroy() { if (cts != null) cts.Cancel(); }
+        static void Log(string s) { LakeshoreDevice.Trace(s); }
+    }
+}

@@ -1,0 +1,1 @@
+Reference only: the Madison ArtPass host scripts (depend on the Madison runtime) that wire BwWorldStreamer into the staging app: GPS (BwNationalHost), markers (BwNationalMarkers), route ribbon (BwRoute). Renamed .cs.txt so copying unity/*.cs does not pull them in. Source: National-Map-M1-20261209 on the Mac, 2026-12-09.
