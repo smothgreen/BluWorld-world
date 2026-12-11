@@ -1,0 +1,78 @@
+{
+  "slug": "hero-corridor",
+  "name": "Hero corridor: Bascom Hill to State St to the Capitol",
+  "phase0_step": 2,
+  "region": "madison",
+  "geometry": {
+    "line": [
+      [
+        -89.4046,
+        43.0753
+      ],
+      [
+        -89.4005,
+        43.0753
+      ],
+      [
+        -89.3985,
+        43.075
+      ],
+      [
+        -89.393,
+        43.0745
+      ],
+      [
+        -89.388,
+        43.0742
+      ],
+      [
+        -89.3842,
+        43.0747
+      ]
+    ],
+    "buffer_m": 110
+  },
+  "status": "in-progress",
+  "layers": {
+    "buildings": {
+      "state": "in-progress",
+      "note": "hand-made models exist on the Mac (see landmark records); not yet in the national streamer",
+      "date": "2026-12-11"
+    },
+    "ground": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "trees": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "water_edges": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "furniture": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "lighting": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "captures": [],
+  "log": [
+    {
+      "date": "2026-12-11",
+      "by": "claude",
+      "what": "area created for Phase 0 (Madison exceptional)"
+    }
+  ],
+  "notes": "David's hero corridor (2026-12-04). Bascom Hall hand-crafted (tier 5) on the Mac."
+}

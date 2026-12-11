@@ -1,0 +1,52 @@
+{
+  "slug": "henry-vilas-zoo",
+  "name": "Henry Vilas Zoo",
+  "phase0_step": 3,
+  "region": "madison",
+  "geometry": {
+    "overture": "a3723885-7545-3ee1-a189-aaf4d7e3bace"
+  },
+  "status": "generic",
+  "layers": {
+    "buildings": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "ground": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "trees": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "water_edges": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "furniture": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "lighting": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "captures": [],
+  "log": [
+    {
+      "date": "2026-12-11",
+      "by": "claude",
+      "what": "area created for Phase 0 (Madison exceptional)"
+    }
+  ],
+  "notes": "Paths, enclosures, animal houses, pond, entrance; original animal figures later."
+}

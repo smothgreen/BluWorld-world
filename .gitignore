@@ -9,3 +9,4 @@ out/
 *.dll
 __pycache__/
 madison-registry.csv
+test/RoofStats.exe

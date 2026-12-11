@@ -23,3 +23,13 @@ Fixes that must survive every re-bake: `height`, `minHeight`, `roof`, `kind`, `n
 - Fix one building: add a correction or edit its landmark record, then `bake.py <region> ... --for-buildings <id>` rewrites just its tile (seconds).
 - Monthly Overture release: re-run the state (`run_state.py --rebake`); unchanged tiles are not rewritten, and the manifests' per-tile hashes say what to publish.
 - Coverage: `pipeline/report.py <out> <title> registry/COVERAGE-<state>.md` lists buildings, tiles, size and the share with real heights per county.
+
+## Areas: what is crafted and what is generic (`registry/areas/<slug>.json`)
+Areas group the map into the places we polish (UW campus, the hero corridor, Henry Vilas Zoo, Capitol Square, parks, shorelines). Each record has:
+- `geometry`: an Overture land_use id, a bbox, or a line with `buffer_m`; `python3 -I pipeline/areas.py geo` resolves them into `registry/areas/geo.geojson`.
+- `status`: generic, in-progress, crafted, verified (checked against Mapillary photos and on the phone), exceptional.
+- `layers`: buildings, ground, trees, water_edges, furniture, lighting, each with a state, note and date.
+- `references` (Mapillary image ids and other photos, shape only), `captures` (preview and engine screenshots with dates), `log`.
+Tools: `areas.py status` writes `registry/AREAS.md` (building counts by tier per area, from the live tiles plus landmark records);
+`areas.py map <png> [bbox]` draws every building coloured by tier with the areas outlined by status.
+In the phone app today, tier 3 kit dressing and tier 4-5 models live only in the Mac Madison build; the app draws them with the generic rules until they are folded into the streamer.

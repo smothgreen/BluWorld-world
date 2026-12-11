@@ -183,9 +183,17 @@ namespace BluWorld.World
             }
             float g = t.HMin + b.Base; float top = g + Math.Max(b.Height, 2.5f); float bottom = g + b.MinHeight - (b.MinHeight > 0 ? 0 : 0.5f);
             var wall = WallColor(b);
-            float roofH = 0; float[] ridge = null;
-            if ((b.Roof == 2 || b.Roof == 3 || b.Roof == 5 || b.Roof == 7) && b.Rings.Count == 1) ridge = RidgeFor(b.Rings[0], b.Height, out roofH);
-            float eave = top - roofH;
+            float area = Math.Abs(Area(b.Rings[0]));
+            List<float[]> rects = null; bool hipped = false; float roofH = 0;
+            if (b.Rings.Count == 1 && WantsPitch(b, area, out hipped)) rects = RoofRects(b.Rings[0], area);
+            if (rects != null)
+            {   // main roof sets the eave; smaller wings get lower ridges (cross gables)
+                float hsMain = 0; foreach (var q in rects) hsMain = Math.Max(hsMain, q[5]);
+                float pitch = b.Kind == 12 ? 1.3f : (b.Kind == 6 || b.Kind == 7) ? 0.55f : 0.62f + 0.18f * ((b.Seed >> 9) % 3) / 2f;   // rise per half-span
+                roofH = Math.Min(hsMain * pitch, Math.Max(b.Height, 2.5f) * 0.45f);
+                if (roofH < 0.8f) rects = null;
+            }
+            float eave = top - roofH; int wins = 0;
             for (int k = 0; k < b.Rings.Count; k++)
             {
                 var r = b.Rings[k]; int n = r.Length / 2; bool ccw = Area(r) > 0; bool outer = k == 0;
@@ -196,15 +204,116 @@ namespace BluWorld.World
                     float dx = bx - ax, dy = by - ay; float len = (float)Math.Sqrt(dx * dx + dy * dy); if (len < 0.05f) continue;
                     float light = 0.82f + 0.18f * (flip ? -dy : dy) / len;   // cheap baked sun from the south-west
                     var c = Shade(wall, light);
-                    float ha = eave, hb = eave;
-                    if (ridge != null) { ha = Math.Max(eave, RoofZ(ridge, ax, ay, eave, roofH)); hb = Math.Max(eave, RoofZ(ridge, bx, by, eave, roofH)); }
-                    int v0 = m.Add(x.P(ax, ay, bottom), c), v1 = m.Add(x.P(bx, by, bottom), c), v2 = m.Add(x.P(bx, by, hb), c), v3 = m.Add(x.P(ax, ay, ha), c);
+                    int v0 = m.Add(x.P(ax, ay, bottom), c), v1 = m.Add(x.P(bx, by, bottom), c), v2 = m.Add(x.P(bx, by, eave), c), v3 = m.Add(x.P(ax, ay, eave), c);
                     if (flip) { m.Tri(BwMeshData.Walls, v0, v2, v1); m.Tri(BwMeshData.Walls, v0, v3, v2); }
                     else { m.Tri(BwMeshData.Walls, v0, v1, v2); m.Tri(BwMeshData.Walls, v0, v2, v3); }
+                    if (rects != null && outer && b.Kind != 6 && b.Kind != 7 && b.Kind != 8)
+                        HouseWindows(m, x, b, ax, ay, dx / len, dy / len, len, flip, g, eave, ref wins);
                 }
             }
-            if (ridge == null) { Flat(m, x, b.Rings, eave, Pick(RoofFlat, b.Seed >> 5), BwMeshData.Roofs); return; }
-            PitchedRoof(m, x, b.Rings[0], ridge, eave, roofH, Pick(RoofDark, b.Seed >> 5), b.Roof == 3);
+            if (rects == null) { Flat(m, x, b.Rings, eave, Pick(RoofFlat, b.Seed >> 5), BwMeshData.Roofs); return; }
+            var roofCol = Pick(RoofHouse, b.Seed >> 5);
+            Flat(m, x, b.Rings, eave, Shade(roofCol, 0.7f), BwMeshData.Roofs);   // closes the top under the roof planes
+            float hsMax = 0; foreach (var q in rects) hsMax = Math.Max(hsMax, q[5]);
+            foreach (var q in rects)
+            {
+                float rh = roofH * q[5] / hsMax; if (rh < 0.5f) continue;
+                PitchedRoof(m, x, q, eave, rh, roofCol, wall, hipped || q[4] < q[5] * 1.15f);
+            }
+        }
+
+        static readonly C4[] Glass = { new C4(46,54,66), new C4(58,64,74), new C4(40,48,58), new C4(66,72,80) };
+        // Windows on pitched-roof buildings: one row per ~2.9 m storey, evenly spaced on walls long enough, as thin quads just
+        // proud of the wall (2 tris each, at most 28 per building). Reads as a house from the street and from the bird's-eye camera.
+        static void HouseWindows(BwMeshData m, Xf x, BwBuilding b, float ax, float ay, float ux, float uy, float len, bool flip, float g, float eave, ref int wins)
+        {
+            if (wins >= 28 || len < 2.6f) return;
+            float nx = flip ? uy : -uy, ny = flip ? -ux : ux; const float off = 0.06f;   // outward normal
+            int floors = Math.Max(1, Math.Min(4, (int)((eave - g - 0.4f) / 2.9f))); if (eave - g < 2.4f) return;
+            int count = Math.Min(6, (int)((len - 0.8f) / 2.7f)); if (count < 1) count = len > 3.2f ? 1 : 0; if (count == 0) return;
+            float w = 0.95f, step = len / count; var col = Glass[(b.Seed >> 17) % (uint)Glass.Length];
+            for (int f = 0; f < floors && wins < 28; f++)
+            {
+                float z0 = g + 0.95f + f * 2.9f, z1 = Math.Min(z0 + 1.45f, eave - 0.25f); if (z1 - z0 < 0.6f) break;
+                for (int i = 0; i < count && wins < 28; i++, wins++)
+                {
+                    float c = step * (i + 0.5f), s0 = c - w / 2, s1 = c + w / 2;
+                    float e0 = ax + ux * s0 + nx * off, n0 = ay + uy * s0 + ny * off, e1 = ax + ux * s1 + nx * off, n1 = ay + uy * s1 + ny * off;
+                    int a0 = m.Add(x.P(e0, n0, z0), col), a1 = m.Add(x.P(e1, n1, z0), col), a2 = m.Add(x.P(e1, n1, z1), col), a3 = m.Add(x.P(e0, n0, z1), col);
+                    if (flip) { m.Tri(BwMeshData.Walls, a0, a2, a1); m.Tri(BwMeshData.Walls, a0, a3, a2); }
+                    else { m.Tri(BwMeshData.Walls, a0, a1, a2); m.Tri(BwMeshData.Walls, a0, a2, a3); }
+                }
+            }
+        }
+
+        static readonly C4[] RoofHouse = { new C4(66,64,64), new C4(84,80,78), new C4(102,86,78), new C4(74,78,86), new C4(118,104,92), new C4(58,60,66),
+                                           new C4(92,92,90), new C4(110,72,60), new C4(78,88,74), new C4(132,124,112) };
+
+        // Which buildings get a pitched roof. Tiles store untagged roofs as flat (1), so 0 and 1 are both "unknown" here;
+        // explicit pitched tags always win. Houses, garages, sheds, barns, churches and small generic or low apartment buildings
+        // are inferred pitched (gabled or hipped by seed). Everything else stays flat.
+        public static bool WantsPitch(BwBuilding b, float area, out bool hipped)
+        {
+            hipped = false;
+            if (b.Roof == 2 || b.Roof == 5 || b.Roof == 7) return true;
+            if (b.Roof == 3 || b.Roof == 4) { hipped = true; return true; }
+            if (b.Roof > 1) return false;
+            if (b.Tier >= 4) return false;   // hand-made landmarks keep their own roofs
+            if (area < 8f || area > 900f) return false;
+            float h = b.Height; bool ok;
+            switch (b.Kind)
+            {
+                case 1: case 6: case 7: case 8: case 19: ok = h <= 14f; break;           // house, garage, shed, barn, farm
+                case 12: ok = area <= 900f; break;                                         // church
+                case 0: ok = h <= 12f && area <= 320f; break;                              // generic: most untagged houses
+                case 3: ok = h <= 13f && area <= 520f; break;                              // low apartments, duplexes
+                default: ok = false; break;
+            }
+            if (!ok) return false;
+            hipped = b.Kind != 6 && b.Kind != 7 && b.Kind != 8 && b.Kind != 12 && (b.Seed >> 13) % 5 < 2;   // ~40% hipped
+            return true;
+        }
+
+        // Splits a footprint into roof rectangles along its main axis (slabs between vertex rows, merged when aligned).
+        // Each rect = {cx, cy, ux, uy (ridge axis), halfLong, halfShort}. Null when the rectangles don't cover the footprint well.
+        public static List<float[]> RoofRects(float[] r, float area)
+        {
+            int n = r.Length / 2; if (n < 3 || n > 40) return null;
+            int bi = 0; float bl = 0;
+            for (int i = 0; i < n; i++) { int j = (i + 1) % n; float dx = r[2 * j] - r[2 * i], dy = r[2 * j + 1] - r[2 * i + 1]; float l = dx * dx + dy * dy; if (l > bl) { bl = l; bi = i; } }
+            int bj = (bi + 1) % n; float ux = r[2 * bj] - r[2 * bi], uy = r[2 * bj + 1] - r[2 * bi + 1]; float L = (float)Math.Sqrt(ux * ux + uy * uy); if (L < 1e-3f) return null; ux /= L; uy /= L;
+            var U = new float[n]; var Vv = new float[n];
+            for (int i = 0; i < n; i++) { U[i] = r[2 * i] * ux + r[2 * i + 1] * uy; Vv[i] = -r[2 * i] * uy + r[2 * i + 1] * ux; }
+            var vs = new List<float>(Vv); vs.Sort(); var rows = new List<float>();
+            foreach (var v in vs) if (rows.Count == 0 || v - rows[rows.Count - 1] > 0.9f) rows.Add(v); else rows[rows.Count - 1] = Math.Max(rows[rows.Count - 1], v);
+            if (rows.Count < 2) return null;
+            var slabs = new List<float[]>();   // u0, u1, v0, v1
+            for (int s = 0; s + 1 < rows.Count; s++)
+            {
+                float v0 = rows[s], v1 = rows[s + 1], vm = (v0 + v1) / 2; var xs = new List<float>();
+                for (int i = 0; i < n; i++)
+                {
+                    int j = (i + 1) % n; float va = Vv[i], vb = Vv[j];
+                    if ((va <= vm && vb > vm) || (vb <= vm && va > vm)) xs.Add(U[i] + (vm - va) / (vb - va) * (U[j] - U[i]));
+                }
+                xs.Sort();
+                for (int k = 0; k + 1 < xs.Count; k += 2)
+                {
+                    float a0 = xs[k], a1 = xs[k + 1]; bool merged = false;
+                    foreach (var q in slabs)
+                        if (Math.Abs(q[3] - v0) < 0.05f && Math.Abs(q[0] - a0) < 1.2f && Math.Abs(q[1] - a1) < 1.2f) { q[3] = v1; q[0] = Math.Min(q[0], a0); q[1] = Math.Max(q[1], a1); merged = true; break; }
+                    if (!merged) slabs.Add(new[] { a0, a1, v0, v1 });
+                }
+            }
+            float cover = 0; var outR = new List<float[]>();
+            foreach (var q in slabs)
+            {
+                float du = q[1] - q[0], dv = q[3] - q[2]; if (du < 1.5f || dv < 1.5f) continue; cover += du * dv;
+                float cu = (q[0] + q[1]) / 2, cv = (q[2] + q[3]) / 2; float wx = cu * ux - cv * uy, wy = cu * uy + cv * ux;
+                if (du >= dv) outR.Add(new[] { wx, wy, ux, uy, du / 2, dv / 2 }); else outR.Add(new[] { wx, wy, -uy, ux, dv / 2, du / 2 });
+            }
+            if (outR.Count == 0 || outR.Count > 6 || cover < area * 0.8f || cover > area * 1.2f) return null;
+            return outR;
         }
 
         // ---------------- styled buildings (styles/building-styles.json) ----------------
@@ -304,42 +413,21 @@ namespace BluWorld.World
             cx = (float)(sx / (3 * a)); cy = (float)(sy / (3 * a));
         }
 
-        // ridge = {cx, cy, ux, uy (long axis unit), halfLong, halfShort}
-        static float[] RidgeFor(float[] r, float h, out float roofH)
+        static void PitchedRoof(BwMeshData m, Xf x, float[] R, float eave, float roofH, C4 col, C4 wall, bool hipped)
         {
-            roofH = 0; int n = r.Length / 2; if (n < 4 || n > 12) return null;
-            // longest edge sets the axis
-            int bi = 0; float bl = 0;
-            for (int i = 0; i < n; i++) { int j = (i + 1) % n; float dx = r[2 * j] - r[2 * i], dy = r[2 * j + 1] - r[2 * i + 1]; float l = dx * dx + dy * dy; if (l > bl) { bl = l; bi = i; } }
-            int bj = (bi + 1) % n; float ux = r[2 * bj] - r[2 * bi], uy = r[2 * bj + 1] - r[2 * bi + 1]; float L = (float)Math.Sqrt(ux * ux + uy * uy); ux /= L; uy /= L;
-            float minU = float.MaxValue, maxU = float.MinValue, minV = float.MaxValue, maxV = float.MinValue;
-            for (int i = 0; i < n; i++) { float u = r[2 * i] * ux + r[2 * i + 1] * uy, v = -r[2 * i] * uy + r[2 * i + 1] * ux; minU = Math.Min(minU, u); maxU = Math.Max(maxU, u); minV = Math.Min(minV, v); maxV = Math.Max(maxV, v); }
-            float rectA = (maxU - minU) * (maxV - minV); if (rectA < 1f || Math.Abs(Area(r)) / rectA < 0.82f) return null;   // only near-rectangles get pitched roofs
-            float hl = (maxU - minU) / 2, hs = (maxV - minV) / 2; if (hs > hl) return null;
-            roofH = Math.Min(hs * 0.75f, h * 0.42f); if (roofH < 0.8f) return null;
-            float cu = (minU + maxU) / 2, cv = (minV + maxV) / 2;
-            return new[] { cu * ux - cv * uy, cu * uy + cv * ux, ux, uy, hl, hs };
-        }
-        static float RoofZ(float[] R, float px, float py, float eave, float roofH)
-        {
-            float dx = px - R[0], dy = py - R[1]; float v = Math.Abs(-dx * R[3] + dy * R[2]);
-            return eave + roofH * Math.Max(0, 1 - v / R[5]);
-        }
-        static void PitchedRoof(BwMeshData m, Xf x, float[] ring, float[] R, float eave, float roofH, C4 col, bool hipped)
-        {
-            float cx = R[0], cy = R[1], ux = R[2], uy = R[3], hl = R[4], hs = R[5]; float vx = -uy, vy = ux; float o = 0.35f;   // eave overhang
+            float cx = R[0], cy = R[1], ux = R[2], uy = R[3], hl = R[4], hs = R[5]; float vx = -uy, vy = ux; float o = 0.4f;   // eave overhang
             float inset = hipped ? Math.Min(hs, hl * 0.9f) : 0f;
             Func<float, float, float, V3> C = (u, v, h) => x.P(cx + ux * u + vx * v, cy + uy * u + vy * v, h);
-            float top = eave + roofH; float lo = eave - o * roofH / hs;
-            var a = C(-hl - o, -hs - o, lo); var b = C(hl + o, -hs - o, lo); var c = C(hl + o, hs + o, lo); var d = C(-hl - o, hs + o, lo);
-            var r0 = C(-hl + inset, 0, top); var r1 = C(hl - inset, 0, top);
+            float top = eave + roofH; float lo = eave - o * roofH / hs; float oe = hipped ? o : 0.15f;   // gables overhang a little at the ends
+            var a = C(-hl - oe, -hs - o, lo); var b = C(hl + oe, -hs - o, lo); var c = C(hl + oe, hs + o, lo); var d = C(-hl - oe, hs + o, lo);
+            var r0 = C(-hl + inset - (hipped ? 0 : oe), 0, top); var r1 = C(hl - inset + (hipped ? 0 : oe), 0, top);
             var cS = Shade(col, 1.08f); var cN = Shade(col, 0.86f);
             Quad(m, a, b, r1, r0, cS); Quad(m, c, d, r0, r1, cN);
             if (hipped) { TriF(m, b, c, r1, Shade(col, 0.97f)); TriF(m, d, a, r0, Shade(col, 0.95f)); }
             else
-            {   // gable ends: triangles of wall colour would need the wall palette; keep roof colour slightly darker
-                var ga = C(-hl, -hs, eave); var gb = C(-hl, hs, eave); var gc = C(-hl, 0, top); TriF(m, gb, ga, gc, Shade(col, 0.8f));
-                var ha = C(hl, -hs, eave); var hb = C(hl, hs, eave); var hc = C(hl, 0, top); TriF(m, ha, hb, hc, Shade(col, 0.8f));
+            {   // gable ends in wall colour
+                var ga = C(-hl, -hs, eave); var gb = C(-hl, hs, eave); var gc = C(-hl, 0, top); TriF(m, gb, ga, gc, Shade(wall, 0.9f));
+                var ha = C(hl, -hs, eave); var hb = C(hl, hs, eave); var hc = C(hl, 0, top); TriF(m, ha, hb, hc, Shade(wall, 0.95f));
             }
         }
         static void Quad(BwMeshData m, V3 a, V3 b, V3 c, V3 d, C4 col)
@@ -357,7 +445,7 @@ namespace BluWorld.World
             int j0 = m.Add(a, col), j1 = m.Add(b, col), j2 = m.Add(c, col);   // M1 fix: own vertices for the back side (see Quad)
             m.Tri(BwMeshData.Roofs, i0, i1, i2); m.Tri(BwMeshData.Roofs, j0, j2, j1);
         }
-        static float Area(float[] r)
+        public static float Area(float[] r)
         {
             double s = 0; int n = r.Length / 2;
             for (int i = 0; i < n; i++) { int j = (i + 1) % n; s += (double)r[2 * i] * r[2 * j + 1] - (double)r[2 * j] * r[2 * i + 1]; }

@@ -1,0 +1,52 @@
+{
+  "slug": "olbrich",
+  "name": "Olbrich Park and Botanical Gardens",
+  "phase0_step": 5,
+  "region": "madison",
+  "geometry": {
+    "overture": "236a5697-896f-377e-9f37-32af707425d6"
+  },
+  "status": "generic",
+  "layers": {
+    "buildings": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "ground": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "trees": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "water_edges": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "furniture": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "lighting": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "captures": [],
+  "log": [
+    {
+      "date": "2026-12-11",
+      "by": "claude",
+      "what": "area created for Phase 0 (Madison exceptional)"
+    }
+  ],
+  "notes": ""
+}

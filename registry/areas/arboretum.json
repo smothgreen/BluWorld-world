@@ -1,0 +1,52 @@
+{
+  "slug": "arboretum",
+  "name": "UW Arboretum",
+  "phase0_step": 5,
+  "region": "madison",
+  "geometry": {
+    "overture": "b315c14b-9b8d-3fa9-a2d5-39a7a6303fbb"
+  },
+  "status": "generic",
+  "layers": {
+    "buildings": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "ground": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "trees": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "water_edges": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "furniture": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "lighting": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "captures": [],
+  "log": [
+    {
+      "date": "2026-12-11",
+      "by": "claude",
+      "what": "area created for Phase 0 (Madison exceptional)"
+    }
+  ],
+  "notes": ""
+}

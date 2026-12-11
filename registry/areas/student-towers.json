@@ -1,0 +1,57 @@
+{
+  "slug": "student-towers",
+  "name": "Student towers (the Hub, the Rive, ...)",
+  "phase0_step": 4,
+  "region": "madison",
+  "geometry": {
+    "bbox": [
+      -89.399,
+      43.071,
+      -89.388,
+      43.077
+    ]
+  },
+  "status": "generic",
+  "layers": {
+    "buildings": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "ground": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "trees": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "water_edges": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "furniture": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "lighting": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "captures": [],
+  "log": [
+    {
+      "date": "2026-12-11",
+      "by": "claude",
+      "what": "area created for Phase 0 (Madison exceptional)"
+    }
+  ],
+  "notes": "Overlaps State St; tracked as its own list of towers."
+}
