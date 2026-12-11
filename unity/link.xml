@@ -1,0 +1,4 @@
+<!-- National map (BwTileSource): keep System.Net.Http for IL2CPP managed stripping on iOS. -->
+<linker>
+  <assembly fullname="System.Net.Http" preserve="all"/>
+</linker>

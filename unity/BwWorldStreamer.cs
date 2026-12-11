@@ -1,11 +1,16 @@
-// Streams BluWorld national tiles (BWT1 street tiles, BWO1 overview tiles) around a target and builds generic meshes.
-// Decode and mesh building run on worker threads; the main thread only uploads meshes (time-sliced).
-// World frame = the Madison frame by default (x = East, y = up, z = North, metres from the Terrace origin), so Madison
-// content from MadisonRegionStreamer lines up. Floating origin beyond Madison is a later step (see INTEGRATION.md).
+// Streams the BluWorld national map around a target and builds generic meshes, anywhere in the US.
+// Four levels, finest first: z16 street tiles (~600 m), z12 overview (~10 km), z8 regional (~150 km), z5 national (~1,250 km).
+// z8/z5 come from the in-app pack (BWP1), so the ground under the camera is never blank, even offline; z16/z12 come from the
+// tile host (BWB1 bundles) through an on-disk LRU cache (BwTileSource). Decode and mesh building run on worker threads;
+// the main thread only uploads meshes (time-sliced).
+// World frame: x = East, y = up (metres above originH0), z = North, metres from the frame origin. Defaults = the Madison
+// pipeline frame, so Madison content from MadisonRegionStreamer lines up. For the whole country turn the floating origin on
+// (floatingOriginDistance, e.g. 2000) and listen to OriginShifted to move anything not parented here.
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -14,54 +19,86 @@ namespace BluWorld.World
 {
     public class BwWorldStreamer : MonoBehaviour
     {
-        [Header("Tiles")]
-        [Tooltip("Folder holding 16/<x>/<y>.bwt and 12/<x>/<y>.bwo. Relative paths are under StreamingAssets.")]
-        public string tileRoot = "bluworld-world/dane";
+        [Header("Tile sources")]
+        [Tooltip("Public read-only tile set, no trailing slash, e.g. https://pub-xxxx.r2.dev/us/v2. Empty = offline (pack + cache only).")]
+        public string tileBaseUrl = "";
+        [Tooltip("In-app fallback pack (BWP1, z8 + z5) under StreamingAssets, from pipeline/lod_pack.py.")]
+        public string fallbackPack = "bluworld-world/us-lod.bwp";
+        [Tooltip("On-disk cache cap for downloaded bundles (MB). Lives in Application.temporaryCachePath, so iOS may purge it.")]
+        public int cacheMegabytes = 64;
+        [Tooltip("Optional folder of loose tiles (16/x/y.bwt, 12/x/y.bwo), relative to StreamingAssets. Editor tests only.")]
+        public string tileRoot = "";
         [Header("World frame (defaults = Madison pipeline origin)")]
         public double originLon = -89.4004587, originLat = 43.0771048, originH0 = 261.526;
         [Header("Streaming")]
         public Transform target;                  // camera or Adam; defaults to Camera.main
-        public int streetRadiusTiles = 2;         // 5x5 street tiles (~2.2 km) around the target
-        public int overviewRadiusTiles = 2;       // 5x5 overview tiles (~36 km)
-        public float streetMaxCameraHeight = 1800f;   // above this only overview tiles are shown
-        public float overviewDrop = 1.5f;         // overview ground sits this far below street ground to avoid z-fighting
+        public int streetRadiusTiles = 2;         // 5x5 street tiles (~3 km) around the target
+        public int overviewRadiusTiles = 2;       // 5x5 overview tiles (~50 km)
+        public int regionalRadiusTiles = 1;       // 3x3 regional tiles near the ground, regionalRadiusHigh from altitude
+        public int regionalRadiusHigh = 2;
+        public int nationalRadiusTiles = 2;
+        [Tooltip("Heights are above the ground under the target, in metres.")]
+        public float streetMaxHeight = 1800f;     // above this only overview levels are shown
+        public float overviewMaxHeight = 60000f;  // above this z12 is unloaded
+        public float nationalMinHeight = 120000f; // above this z5 is shown
+        public float[] levelDrop = { 0f, 1.5f, 6f, 40f };   // z16, z12, z8, z5: coarser ground sits lower to avoid z-fighting
         public int maxCommitsPerFrame = 1;
-        public int maxWorkers = 3;
+        public int maxWorkers = 4;
+        public float retrySeconds = 8f;
         [Header("Madison handover")]
         [Tooltip("Skip buildings at or above this fidelity tier (crafted art comes from the Madison streamer). 0 = keep all.")]
         public int skipBuildingTierAtOrAbove = 4;
         [Tooltip("Street tiles whose centre falls inside these world rects (xMin, zMin, xMax, zMax) are left to the Madison streamer.")]
         public List<Vector4> excludeRects = new List<Vector4>();
+        [Tooltip("Also cut the excluded rects out of the z12/z8 overview levels (triangles and trees inside are dropped), so the Madison overview is not drawn over.")]
+        public bool excludeOverviewLevels = true;
+        // M1 fix: the rects are kept in lon/lat (from the start frame) so they stay put across floating-origin shifts and JumpTo.
+        readonly List<double[]> excludeLL = new List<double[]>();
         [Header("Look")]
         public Material groundMat, wallMat, roofMat, roadMat, waterMat, treeMat;
         public bool drawTrees = true;
+        [Tooltip("Street tiles cast shadows. Off saves a shadow pass on phones (M2 heat).")]
+        public bool streetShadows = true;
         [Tooltip("styles/building-styles.json: rules that decide how categories of generic buildings look. Empty = built-in look.")]
         public TextAsset buildingStyles;
         [Header("Floating origin (off inside Madison; needed state-wide)")]
         [Tooltip("When the target is farther than this from the world origin (metres), re-anchor the world frame on it. 0 = off.")]
         public float floatingOriginDistance = 0f;
         /// Raised after a re-anchor with the exact old->new world mapping; move anything not parented to this streamer with it.
+        /// excludeRects are in the old frame too: update them (or leave the floating origin off where they matter).
         public event Action<Func<Vector3, Vector3>> OriginShifted;
         public double OriginLon { get { return world.Lon0; } }
         public double OriginLat { get { return world.Lat0; } }
 
+        static readonly int[] Zooms = { 16, 12, 8, 5 };
         BwFrame world;
+        BwTileSource source;
+        BwPack pack;
+        CancellationTokenSource cts = new CancellationTokenSource();
         readonly Dictionary<long, Entry> live = new Dictionary<long, Entry>();
+        readonly Dictionary<long, float> retryAt = new Dictionary<long, float>();
         readonly ConcurrentQueue<Built> done = new ConcurrentQueue<Built>();
-        int inflight;
+        int inflight, generation;
         Mesh treeMesh;
         public int LoadedStreet { get; private set; }
         public int LoadedOverview { get; private set; }
+        public int LoadedRegional { get; private set; }
         public float LastCommitMs { get; private set; }
+        /// Tiles requested but not yet built (0 = the area around the target has settled).
+        public int Pending { get { int n = 0; foreach (var e in live.Values) if (e.pending) n++; return n; } }
+        public float HeightAboveGround { get; private set; }
+        public BwTileSource Source { get { return source; } }
 
-        class Entry { public int z, x, y; public GameObject go; public bool pending; public Matrix4x4[][] trees; public List<V3> treePos; public List<float> treeScale; }
-        class Built { public long key; public int z, x, y; public BwMeshData mesh; public string error; }
+        class Entry { public int z, x, y; public GameObject go; public bool pending, empty; public BwTile ground; public Matrix4x4[][] trees; public List<V3> treePos; public List<float> treeScale; }
+        class Built { public long key; public int z, x, y, gen; public BwMeshData mesh; public BwTile ground; public string error; public bool retry, empty; }
 
         static long Key(int z, int x, int y) { return ((long)z << 56) | ((long)x << 28) | (long)y; }
+        static int Level(int z) { return z == 16 ? 0 : z == 12 ? 1 : z == 8 ? 2 : 3; }
 
         void Awake()
         {
             world = BwFrame.At(originLon, originLat, originH0);
+            foreach (var r in excludeRects) { double a0, b0, a1, b1; world.ToLonLat(r.x, r.y, out a0, out b0); world.ToLonLat(r.z, r.w, out a1, out b1); excludeLL.Add(new[] { a0, b0, a1, b1 }); }
             if (buildingStyles != null) { try { BwStyleSet.Current = BwStyleSet.Parse(buildingStyles.text); } catch (Exception ex) { Debug.LogError("[BwWorld] building styles: " + ex.Message); } }
             if (target == null && Camera.main != null) target = Camera.main.transform;
             var sh = Shader.Find("BluWorld/VertexColorLit");
@@ -72,55 +109,91 @@ namespace BluWorld.World
             if (waterMat == null) { waterMat = new Material(sh); waterMat.SetFloat("_Gloss", 0.8f); }
             if (treeMat == null) { treeMat = new Material(sh); treeMat.enableInstancing = true; }
             treeMesh = BuildTreeMesh();
+            source = MakeSource();
         }
 
-        string PathFor(int z, int x, int y)
+        BwTileSource MakeSource()
         {
-            string root = Path.IsPathRooted(tileRoot) ? tileRoot : Path.Combine(Application.streamingAssetsPath, tileRoot);
-            return Path.Combine(root, z.ToString(), x.ToString(), y + (z == 16 ? ".bwt" : ".bwo"));
+            string sa = Application.streamingAssetsPath;
+            if (!string.IsNullOrEmpty(fallbackPack))
+            {
+                string pp = Path.IsPathRooted(fallbackPack) ? fallbackPack : Path.Combine(sa, fallbackPack);
+                try { if (File.Exists(pp)) pack = new BwPack(pp); else Debug.LogWarning("[BwWorld] no fallback pack at " + pp); }
+                catch (Exception ex) { Debug.LogError("[BwWorld] fallback pack: " + ex.Message); }
+            }
+            BwDiskCache cache = null;
+            try { cache = new BwDiskCache(Path.Combine(Application.temporaryCachePath, "bw-tiles"), (long)cacheMegabytes << 20); }
+            catch (Exception ex) { Debug.LogWarning("[BwWorld] no tile cache: " + ex.Message); }
+            string local = string.IsNullOrEmpty(tileRoot) ? null : Path.IsPathRooted(tileRoot) ? tileRoot : Path.Combine(sa, tileRoot);
+            return new BwTileSource(tileBaseUrl, pack, cache, null, local);
         }
 
         void Update()
         {
             if (target == null) return;
-            if (floatingOriginDistance > 0 && new Vector2(target.position.x, target.position.z).magnitude > floatingOriginDistance) Reanchor();
-            Vector3 p = target.position;
+            // M1 fix: the streamer may sit under a parent or at an offset (Madison Root = 6000,0,6000): work in its local space.
+            Vector3 p = TargetLocal;
+            if (floatingOriginDistance > 0 && new Vector2(p.x, p.z).magnitude > floatingOriginDistance) { Reanchor(null); p = TargetLocal; }
             double lon, lat; world.ToLonLat(p.x, p.z, out lon, out lat);
-            var want = new HashSet<long>();
-            bool street = p.y < streetMaxCameraHeight;
-            Want(16, lon, lat, street ? streetRadiusTiles : -1, want, true);
-            Want(12, lon, lat, overviewRadiusTiles, want, false);
+            float g; HeightAboveGround = TryGroundY(lon, lat, out g) ? p.y - g : p.y;
+            float hag = HeightAboveGround;
+            bool street = hag < streetMaxHeight, overview = hag < overviewMaxHeight, national = hag > nationalMinHeight;
 
-            foreach (var k in want)
+            // what should be loaded, most urgent first: the coarse ground right under the target, then near-to-far by level
+            var want = new List<KeyValuePair<long, double>>(); var wantSet = new HashSet<long>();
+            Want(5, lon, lat, national ? nationalRadiusTiles : 0, want, wantSet, 0);
+            Want(8, lon, lat, street ? regionalRadiusTiles : regionalRadiusHigh, want, wantSet, 1);
+            if (overview) Want(12, lon, lat, overviewRadiusTiles, want, wantSet, 2);
+            if (street) Want(16, lon, lat, streetRadiusTiles, want, wantSet, 2);
+            want.Sort((p1, p2) => p1.Value.CompareTo(p2.Value));
+
+            float now = Time.realtimeSinceStartup;
+            foreach (var kv in want)
             {
-                if (live.ContainsKey(k) || inflight >= maxWorkers) continue;
+                long k = kv.Key; if (inflight >= maxWorkers) break;
+                if (live.ContainsKey(k)) continue;
+                float t; if (retryAt.TryGetValue(k, out t) && t > now) continue;
                 int z = (int)(k >> 56), x = (int)((k >> 28) & 0xfffffff), y = (int)(k & 0xfffffff);
                 live[k] = new Entry { z = z, x = x, y = y, pending = true };
                 Launch(k, z, x, y);
             }
             var drop = new List<long>();
-            foreach (var kv in live) if (!want.Contains(kv.Key) && !kv.Value.pending) drop.Add(kv.Key);
+            foreach (var kv in live) if (!wantSet.Contains(kv.Key) && !kv.Value.pending) drop.Add(kv.Key);
             foreach (var k in drop) { var e = live[k]; if (e.go != null) { DestroyMeshes(e.go); Destroy(e.go); } live.Remove(k); }
 
             var sw = System.Diagnostics.Stopwatch.StartNew(); int commits = 0; Built b;
             while (commits < maxCommitsPerFrame && done.TryDequeue(out b))
             {
                 Entry e;
-                if (!live.TryGetValue(b.key, out e)) continue;   // unloaded while building
+                if (b.gen != generation || !live.TryGetValue(b.key, out e)) continue;   // unloaded or re-anchored while building
                 e.pending = false;
-                if (b.error != null) { Debug.LogWarning("[BwWorld] tile " + b.z + "/" + b.x + "/" + b.y + ": " + b.error); continue; }
-                if (b.mesh == null) continue;                   // tile not baked (outside the region)
+                if (b.retry) { live.Remove(b.key); retryAt[b.key] = now + retrySeconds; Debug.LogWarning("[BwWorld] tile " + b.z + "/" + b.x + "/" + b.y + " will retry: " + b.error); continue; }
+                retryAt.Remove(b.key);
+                if (b.error != null) { e.empty = true; Debug.LogWarning("[BwWorld] tile " + b.z + "/" + b.x + "/" + b.y + ": " + b.error); continue; }
+                e.ground = b.ground;
+                if (b.empty || b.mesh == null) { e.empty = true; continue; }   // nothing baked there (ocean, outside the US)
                 e.go = Commit(b); e.treePos = b.mesh.TreePos; e.treeScale = b.mesh.TreeScale; e.trees = TreeBatches(e.treePos, e.treeScale); commits++;
             }
             if (commits > 0) LastCommitMs = (float)sw.Elapsed.TotalMilliseconds;
-            int s = 0, o = 0; foreach (var e in live.Values) if (e.go != null) { if (e.z == 16) s++; else o++; }
-            LoadedStreet = s; LoadedOverview = o;
+
+            // show a coarse level only where the finer one isn't covering yet (or from altitude)
+            bool z12Here = Covered(12, lon, lat), z8Here = Covered(8, lon, lat);
+            bool show8 = !street || !z12Here, show5 = national || !z8Here;
+            int s = 0, o = 0, r = 0;
+            foreach (var e in live.Values)
+            {
+                if (e.go == null) continue;
+                bool vis = e.z == 16 ? street : e.z == 12 ? overview : e.z == 8 ? show8 : show5;
+                if (e.go.activeSelf != vis) e.go.SetActive(vis);
+                if (e.z == 16) s++; else if (e.z == 12) o++; else r++;
+            }
+            LoadedStreet = s; LoadedOverview = o; LoadedRegional = r;
             if (drawTrees && street)
                 foreach (var e in live.Values)
-                    if (e.trees != null) foreach (var batch in e.trees) Graphics.DrawMeshInstanced(treeMesh, 0, treeMat, batch, batch.Length, null, ShadowCastingMode.Off, false);
+                    if (e.z == 16 && e.trees != null) foreach (var batch in e.trees) Graphics.DrawMeshInstanced(treeMesh, 0, treeMat, batch, batch.Length, null, ShadowCastingMode.Off, false, gameObject.layer);
         }
 
-        void Want(int z, double lon, double lat, int r, HashSet<long> want, bool streetLevel)
+        void Want(int z, double lon, double lat, int r, List<KeyValuePair<long, double>> want, HashSet<long> set, int rank)
         {
             if (r < 0) return;
             double fx, fy; BwTile.LonLatToTile(lon, lat, z, out fx, out fy); int cx = (int)fx, cy = (int)fy;
@@ -128,38 +201,77 @@ namespace BluWorld.World
                 for (int dy = -r; dy <= r; dy++)
                 {
                     int x = cx + dx, y = cy + dy;
-                    if (streetLevel && Excluded(x, y)) continue;
-                    want.Add(Key(z, x, y));
+                    if (z == 16 && Excluded(x, y)) continue;
+                    long k = Key(z, x, y); if (!set.Add(k)) continue;
+                    double ex = x + 0.5 - fx, ey = y + 0.5 - fy; double d = Math.Sqrt(ex * ex + ey * ey);   // in tiles of this level
+                    double pri = (dx == 0 && dy == 0 && z <= 8) ? -1 : rank * 100 + d * (z == 16 ? 1 : 3);
+                    want.Add(new KeyValuePair<long, double>(k, pri));
                 }
         }
 
+        bool Covered(int z, double lon, double lat)
+        {
+            double fx, fy; BwTile.LonLatToTile(lon, lat, z, out fx, out fy);
+            Entry e; return live.TryGetValue(Key(z, (int)fx, (int)fy), out e) && e.go != null;   // a rendered mesh, not just a finished request (404/offline/error leave the coarser level showing)
+        }
+
+        Vector3 TargetLocal { get { return transform.InverseTransformPoint(target.position); } set { target.position = transform.TransformPoint(value); } }
+
         bool Excluded(int x, int y)
         {
-            if (excludeRects.Count == 0) return false;
-            double lon, lat, e, n; BwTile.TileCenter(x, y, 16, out lon, out lat); world.ToEN(lon, lat, out e, out n);
-            foreach (var r in excludeRects) if (e >= r.x && e <= r.z && n >= r.y && n <= r.w) return true;
+            if (excludeLL.Count == 0) return false;
+            double lon, lat; BwTile.TileCenter(x, y, 16, out lon, out lat);
+            foreach (var r in excludeLL) if (lon >= r[0] && lon <= r[2] && lat >= r[1] && lat <= r[3]) return true;
             return false;
+        }
+
+        // Drops triangles (by centroid) and trees inside the excluded lon/lat rects, in the frame the mesh was built in.
+        static void CutExcluded(BwMeshData m, BwFrame w, List<double[]> rects)
+        {
+            var en = new List<double[]>();
+            foreach (var r in rects) { double e0, n0, e1, n1; w.ToEN(r[0], r[1], out e0, out n0); w.ToEN(r[2], r[3], out e1, out n1); en.Add(new[] { e0, n0, e1, n1 }); }
+            Func<float, float, bool> inside = (e, n) => { foreach (var r in en) if (e >= r[0] && e <= r[2] && n >= r[1] && n <= r[3]) return true; return false; };
+            for (int s = 0; s < BwMeshData.SubCount; s++)
+            {
+                var t = m.T[s]; var keep = new List<int>(t.Count);
+                for (int i = 0; i + 2 < t.Count; i += 3)
+                {
+                    var a = m.V[t[i]]; var b = m.V[t[i + 1]]; var c = m.V[t[i + 2]];
+                    if (inside((a.x + b.x + c.x) / 3f, (a.z + b.z + c.z) / 3f)) continue;
+                    keep.Add(t[i]); keep.Add(t[i + 1]); keep.Add(t[i + 2]);
+                }
+                t.Clear(); t.AddRange(keep);
+            }
+            for (int i = m.TreePos.Count - 1; i >= 0; i--) if (inside(m.TreePos[i].x, m.TreePos[i].z)) { m.TreePos.RemoveAt(i); m.TreeScale.RemoveAt(i); }
         }
 
         void Launch(long key, int z, int x, int y)
         {
             inflight++;
-            string path = PathFor(z, x, y); var w = world; int skip = skipBuildingTierAtOrAbove;
-            Task.Run(() =>
+            var w = world; int skip = skipBuildingTierAtOrAbove, gen = generation; var src = source; var ct = cts.Token;
+            var cut = (excludeLL.Count > 0 && (z == 16 || (excludeOverviewLevels && (z == 12 || z == 8)))) ? new List<double[]>(excludeLL) : null;
+            Task.Run(async () =>
             {
-                var res = new Built { key = key, z = z, x = x, y = y };
+                var res = new Built { key = key, z = z, x = x, y = y, gen = gen };
                 try
                 {
-                    if (File.Exists(path))
+                    var got = await src.GetTile(z, x, y, ct).ConfigureAwait(false);
+                    if (got.Status == BwTileSource.Status.Retry) { res.retry = true; res.error = got.Error; }
+                    else if (got.Status == BwTileSource.Status.Empty) res.empty = true;
+                    else
                     {
-                        var t = BwTile.Decode(File.ReadAllBytes(path));
-                        if (skip > 0) t.Buildings.RemoveAll(bb => bb.Tier >= skip);
+                        var t = BwTile.Decode(got.Data);
+                        if (skip > 0 && t.Buildings != null) t.Buildings.RemoveAll(bb => bb.Tier >= skip);
                         res.mesh = BwMeshKit.Build(t, w);
+                        if (cut != null) { CutExcluded(res.mesh, w, cut); if (res.mesh.TriangleCount == 0 && res.mesh.TreePos.Count == 0) res.empty = true; }
+                        if (z <= 12) res.ground = t;   // keep overview levels for ground-height lookups
+                        else res.ground = new BwTile { Magic = t.Magic, Z = t.Z, X = t.X, Y = t.Y, Lon0 = t.Lon0, Lat0 = t.Lat0, WidthM = t.WidthM, HeightM = t.HeightM, HMin = t.HMin, HmN = t.HmN, Height = t.Height };   // M2: z16 keeps only its height grid (ground for the avatar)
                     }
                 }
+                catch (OperationCanceledException) { res.retry = true; res.error = "cancelled"; }
                 catch (Exception ex) { res.error = ex.Message; }
                 done.Enqueue(res);
-                System.Threading.Interlocked.Decrement(ref inflight);
+                Interlocked.Decrement(ref inflight);
             });
         }
 
@@ -167,7 +279,7 @@ namespace BluWorld.World
         {
             var m = b.mesh; var mesh = new Mesh { indexFormat = IndexFormat.UInt32, name = "bw_" + b.z + "_" + b.x + "_" + b.y };
             var v = new Vector3[m.V.Count]; var c = new Color32[m.C.Count];
-            float drop = b.z == 16 ? 0f : -overviewDrop;
+            float drop = -levelDrop[Math.Min(Level(b.z), levelDrop.Length - 1)];
             for (int i = 0; i < v.Length; i++) { v[i] = new Vector3(m.V[i].x, m.V[i].y + drop, m.V[i].z); c[i] = new Color32(m.C[i].r, m.C[i].g, m.C[i].b, 255); }
             mesh.vertices = v; mesh.colors32 = c;
             var mats = new List<Material>(); int sub = 0;
@@ -180,21 +292,65 @@ namespace BluWorld.World
                 mesh.SetTriangles(m.T[s], sub++, false); mats.Add(all[s]);
             }
             mesh.RecalculateBounds(); mesh.RecalculateNormals();
-            var go = new GameObject(mesh.name); go.transform.SetParent(transform, false);
+            var go = new GameObject(mesh.name) { layer = gameObject.layer }; go.transform.SetParent(transform, false);   // M1 fix: tiles take the streamer's layer (host cameras cull by layer)
             go.AddComponent<MeshFilter>().sharedMesh = mesh;
             var mr = go.AddComponent<MeshRenderer>(); mr.sharedMaterials = mats.ToArray();
-            mr.shadowCastingMode = b.z == 16 ? ShadowCastingMode.On : ShadowCastingMode.Off;
+            mr.shadowCastingMode = b.z == 16 && streetShadows ? ShadowCastingMode.On : ShadowCastingMode.Off;
             return go;
         }
 
         static void DestroyMeshes(GameObject go) { var mf = go.GetComponent<MeshFilter>(); if (mf != null && mf.sharedMesh != null) Destroy(mf.sharedMesh); }
 
-        // Re-anchor the world frame on the target. The frame is linear in lon/lat, so old -> new is exact:
+        // ---------------- location API (for the native bridge: GPS, event and quest placement) ----------------
+
+        /// World position of a lon/lat on the ground (finest loaded level), plus `above` metres. False if no ground is loaded there yet
+        /// (the y is then the frame's origin height; ask again once tiles arrive).
+        public bool LonLatToWorld(double lon, double lat, float above, out Vector3 pos)
+        {
+            double e, n; world.ToEN(lon, lat, out e, out n); float g; bool ok = TryGroundY(lon, lat, out g);
+            pos = transform.TransformPoint(new Vector3((float)e, (ok ? g : 0f) + above, (float)n)); return ok;   // Unity world space
+        }
+
+        /// Height datum of the current frame (local y = absolute metres - FrameH0).
+        public double FrameH0 { get { return world.H0; } }
+        /// Streamer-local east/north metres <-> lon/lat in the current (possibly re-anchored) frame.
+        public void LonLatToLocalEN(double lon, double lat, out double e, out double n) { world.ToEN(lon, lat, out e, out n); }
+        public void LocalENToLonLat(double e, double n, out double lon, out double lat) { world.ToLonLat(e, n, out lon, out lat); }
+
+        /// Unity world position -> lon/lat.
+        public void WorldToLonLat(Vector3 p, out double lon, out double lat) { p = transform.InverseTransformPoint(p); world.ToLonLat(p.x, p.z, out lon, out lat); }
+
+        /// Ground height (streamer-local y) under a lon/lat from the finest loaded level (z16 street ground first, then z12, z8, z5).
+        public bool TryGroundY(double lon, double lat, out float y)
+        {
+            for (int li = 0; li < Zooms.Length; li++)
+            {
+                int z = Zooms[li]; double fx, fy; BwTile.LonLatToTile(lon, lat, z, out fx, out fy);
+                Entry e; if (!live.TryGetValue(Key(z, (int)fx, (int)fy), out e) || e.ground == null || e.ground.Height == null) continue;
+                var t = e.ground; var tf = BwFrame.At(t.Lon0, t.Lat0, 0); double le, ln; tf.ToEN(lon, lat, out le, out ln);
+                y = t.GroundAt((float)le, (float)ln) - (float)world.H0 - levelDrop[Math.Min(li, levelDrop.Length - 1)];
+                return true;
+            }
+            y = 0; return false;
+        }
+
+        /// Move the target to a lon/lat anywhere in the country (first GPS fix, search result, "take me to"). The world frame is
+        /// re-anchored there, so precision stays at centimetres; loaded tiles that are now far away unload on the next frame.
+        /// The target keeps its height above the old ground; use LonLatToWorld once ground loads to settle it.
+        public void JumpTo(double lon, double lat)
+        {
+            if (target == null) return;
+            Reanchor(new[] { lon, lat });
+            TargetLocal = new Vector3(0, TargetLocal.y, 0);
+        }
+
+        // Re-anchor the world frame on the target (or on `at`). The frame is linear in lon/lat, so old -> new is exact:
         // new = S * old + T with S = (EMn/EMo, 1, NMn/NMo). Tiles get that scale and offset on their transforms (no rebuild),
         // trees are re-placed, and listeners move everything else.
-        void Reanchor()
+        void Reanchor(double[] at)
         {
-            double lon, lat; world.ToLonLat(target.position.x, target.position.z, out lon, out lat);
+            double lon, lat;
+            if (at != null) { lon = at[0]; lat = at[1]; } else { var tl = TargetLocal; world.ToLonLat(tl.x, tl.z, out lon, out lat); }
             var nw = BwFrame.At(lon, lat, world.H0); var ow = world;
             float sx = (float)(nw.EM / ow.EM), sz = (float)(nw.NM / ow.NM);
             float tx = (float)((ow.Lon0 - nw.Lon0) * nw.EM), tz = (float)((ow.Lat0 - nw.Lat0) * nw.NM);
@@ -209,8 +365,9 @@ namespace BluWorld.World
                     e.trees = TreeBatches(e.treePos, e.treeScale);
                 }
             }
-            target.position = map(target.position);
-            // tiles still building use the old frame: drop them so they rebuild in the new one
+            TargetLocal = map(TargetLocal);
+            // tiles still building use the old frame: forget them so they rebuild in the new one (results are dropped by generation)
+            generation++;
             var stale = new List<long>(); foreach (var kv in live) if (kv.Value.pending) stale.Add(kv.Key);
             foreach (var k in stale) live.Remove(k);
             if (OriginShifted != null) OriginShifted(map);
@@ -219,14 +376,14 @@ namespace BluWorld.World
         Matrix4x4[][] TreeBatches(List<V3> pos, List<float> scale)
         {
             int n = pos.Count; if (n == 0) return null;
-            var batches = new List<Matrix4x4[]>();
+            var batches = new List<Matrix4x4[]>(); var l2w = transform.localToWorldMatrix;   // M1 fix: instanced matrices are world space
             for (int i = 0; i < n; i += 1023)
             {
                 int k = Math.Min(1023, n - i); var a = new Matrix4x4[k];
                 for (int j = 0; j < k; j++)
                 {
                     var p = pos[i + j]; float s = scale[i + j];
-                    a[j] = Matrix4x4.TRS(new Vector3(p.x, p.y, p.z), Quaternion.Euler(0, (i + j) * 47 % 360, 0), new Vector3(s, s, s));
+                    a[j] = l2w * Matrix4x4.TRS(new Vector3(p.x, p.y, p.z), Quaternion.Euler(0, (i + j) * 47 % 360, 0), new Vector3(s, s, s));
                 }
                 batches.Add(a);
             }
@@ -253,14 +410,21 @@ namespace BluWorld.World
             return m;
         }
 
-        // Swap the style rules at runtime (editor tweak, remote config). Loaded tiles are dropped and rebuild with the new look; no download.
+        // Swap the style rules at runtime (editor tweak, remote config). Loaded tiles are dropped and rebuild with the new look; no download
+        // beyond what the cache already holds.
         public void ApplyStyles(string json)
         {
             BwStyleSet.Current = string.IsNullOrEmpty(json) ? null : BwStyleSet.Parse(json);
             foreach (var e in live.Values) if (e.go != null) { DestroyMeshes(e.go); Destroy(e.go); }
-            live.Clear();
+            live.Clear(); generation++;
         }
 
-        void OnDestroy() { foreach (var e in live.Values) if (e.go != null) { DestroyMeshes(e.go); Destroy(e.go); } live.Clear(); }
+        void OnDestroy()
+        {
+            cts.Cancel();
+            foreach (var e in live.Values) if (e.go != null) { DestroyMeshes(e.go); Destroy(e.go); }
+            live.Clear();
+            if (pack != null) pack.Dispose();
+        }
     }
 }

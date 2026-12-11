@@ -1,0 +1,469 @@
+// National map host for the Madison ArtPass scene (roadmap M1). New file: no Madison script is edited.
+// Resources/BwNational.txt: "off" (or missing) = nothing; "on" = national streamer outside Madison; "flight" = on + one scripted
+// proof flight (Madison -> Mount Horeb -> 250 km -> Minneapolis -> Anchorage -> back), with frame log, tile counters and stills.
+// Madison stays the crafted ArtPass world: the national streamer sits at MadisonRegionStreamer.Root in the same frame (x = E,
+// y = up above h0 261.526, z = N) and leaves the Madison overview rect out of its z16/z12/z8 levels.
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using BluWorld.MadisonLab;
+using UnityEngine;
+using UnityEngine.Profiling;
+using UnityEngine.Rendering;
+
+namespace BluWorld.World
+{
+    public sealed class BwNationalHost : MonoBehaviour
+    {
+        public const string TileBaseUrl = "https://pub-7ac7f6b771e749eea60d34f053dcb114.r2.dev/us/v2";
+        public const int TileLayer = MadisonOverview.Layer;   // drawn at every height of the Madison camera (it culls to overview|mark above 600 m); M2: was MarkLayer
+        public static readonly Rect MadisonRect = new Rect(-7500f, -6500f, 17000f, 17500f);   // the rect MadisonAdamZoom gives MadisonOverview.Build
+        const double MadLon = -89.4004587, MadLat = 43.0771048;
+        public static BwNationalHost Instance;
+        public static string Mode = "off", Status = "";
+        public BwWorldStreamer Streamer;
+        Camera cam; string dir; StringBuilder csv; string phase = "boot"; float flightT0;
+        readonly List<string> summary = new List<string>(); readonly List<float> phaseMs = new List<float>();
+        bool away;   // jumped away from Madison: hide the Madison world
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+        static void AutoBoot()
+        {
+            var ta = Resources.Load<TextAsset>("BwNational"); Mode = ta ? ta.text.Trim().ToLowerInvariant() : "off";
+            if (Mode != "on" && Mode != "flight") return;
+            // M1: boot scenes can clear root objects, so don't park an object early: create the host once the Madison map exists.
+            Application.onBeforeRender += Poll;
+        }
+        static bool booted;
+        static void Poll()
+        {
+            if (booted || MadisonAdamZoom.Instance == null) return;
+            booted = true; Application.onBeforeRender -= Poll;
+            Instance = new GameObject("BwNational host").AddComponent<BwNationalHost>();
+            DontDestroyOnLoad(Instance.gameObject);
+        }
+
+        /// Editor / QA: start the host by hand (mode "on" or "flight") once the Madison map is booted.
+        public static string Boot(string mode)
+        {
+            if (Instance != null) { if (Instance.Streamer != null) Destroy(Instance.Streamer.gameObject); Destroy(Instance.gameObject); }
+            Mode = mode; Instance = new GameObject("BwNational host").AddComponent<BwNationalHost>(); return "host " + mode;
+        }
+
+        IEnumerator Start()
+        {
+            Application.runInBackground = true;
+            float t0 = Time.realtimeSinceStartup;
+            while (MadisonAdamZoom.Instance == null || MadisonAdamZoom.Instance.Phase == "load" || MadisonAdamZoom.Instance.Phase == "overview-build" || MadisonAdamZoom.Instance.Phase == "prewarm")
+            {
+                if (Time.realtimeSinceStartup - t0 > 240f) { Log("NATIONAL no Madison map after 240 s (phase " + (MadisonAdamZoom.Instance ? MadisonAdamZoom.Instance.Phase : "none") + "): not starting"); yield break; }
+                yield return null;
+            }
+            cam = Camera.main;
+            if (Mode == "flight") { try { var c = Path.Combine(Application.temporaryCachePath, "bw-tiles"); if (Directory.Exists(c)) Directory.Delete(c, true); } catch (Exception ex) { Log("NATIONAL cache clear failed " + ex.Message); } }
+            var go = new GameObject("BwWorld") { layer = TileLayer }; go.SetActive(false);
+            go.transform.position = MadisonRegionStreamer.Root;
+            Streamer = go.AddComponent<BwWorldStreamer>();
+            Streamer.tileBaseUrl = TileBaseUrl;
+            Streamer.fallbackPack = "bluworld-world/us-lod.bwp";
+            Streamer.target = cam.transform;
+            Streamer.floatingOriginDistance = 0f;   // inside Madison for now (the Madison streamer does not listen to OriginShifted)
+            Streamer.skipBuildingTierAtOrAbove = 4;
+            Streamer.excludeRects = new List<Vector4> { new Vector4(MadisonRect.xMin, MadisonRect.yMin, MadisonRect.xMax, MadisonRect.yMax) };
+            Streamer.buildingStyles = Resources.Load<TextAsset>("BwBuildingStyles");
+            Streamer.streetShadows = false;   // M2 heat: no shadow pass for the generic national tiles
+            go.SetActive(true);
+            Markers = go.AddComponent<BwNationalMarkers>(); Markers.Streamer = Streamer;
+            Route = go.AddComponent<BwRoute>(); Route.Streamer = Streamer;
+            if (pendingRoute != null) { Route.Apply(pendingRoute); pendingRoute = null; }
+            if (pendingItems != null) { Markers.Apply(pendingItems); pendingItems = null; }
+            try { BwNationalMarkers.BW_UfoAction("national-ready", ""); } catch (Exception) { }   // host replays its latest v2 snapshot and location state
+            Tint(Streamer.groundMat, GroundTint); Tint(Streamer.roadMat, GroundTint); Tint(Streamer.waterMat, WaterTint);
+            Tint(Streamer.wallMat, BuildingTint); Tint(Streamer.roofMat, BuildingTint); Tint(Streamer.treeMat, TreeTint);
+            Log("NATIONAL started mode=" + Mode + " base=" + TileBaseUrl + " pack=" + Streamer.Source.HasPackLevel(8) + "/" + Streamer.Source.HasPackLevel(5) + " after " + (Time.realtimeSinceStartup - t0).ToString("F1") + " s");
+            if (Mode == "flight") yield return Flight();
+            if (Mode == "gps") yield return GpsProbe();
+        }
+
+        // ---------------- M2 probe: feed GPS fixes through the real host entry point (MadisonUfo.SetPlayerLocation) ----------------
+        void Fix(double lat, double lon, float acc)
+        {
+            if (MadisonUfo.Instance != null) MadisonUfo.Instance.SendMessage("SetPlayerLocation", string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:F7},{1:F7},{2:F1}", lat, lon, acc));
+            else MadisonAdamZoom.SetGps(lat, lon, acc);
+        }
+        /// Adam's position back to lon/lat through the national frame, against the last fix (metres).
+        string AdamErr(double lat, double lon)
+        {
+            var z = MadisonAdamZoom.Instance; double al, aa; Streamer.WorldToLonLat(z.AdamWorld, out al, out aa);
+            double de = (al - lon) * 111320.0 * Math.Cos(lat * Math.PI / 180), dn = (aa - lat) * 110540.0;
+            float g; bool hasG = Streamer.TryGroundY(lon, lat, out g);
+            return "adam err " + Math.Sqrt(de * de + dn * dn).ToString("F2") + " m, feet y " + (z.AdamWorld.y - MadisonRegionStreamer.Root.y).ToString("F1") + " vs ground " + (hasG ? g.ToString("F1") : "none") + ", state " + MadisonAdamZoom.GpsState + ", away " + Away + ", reanchors " + Reanchors + ", pill '" + (PillText() ?? "") + "', pending " + Streamer.Pending + " street " + Streamer.LoadedStreet;
+        }
+        IEnumerator Walk(string tag, double lat0, double lon0, double brgDeg, float mps, int secs, float acc)
+        {
+            double b = brgDeg * Math.PI / 180, lat = lat0, lon = lon0; Mark();
+            for (int i = 0; i <= secs; i++)
+            {
+                lat = lat0 + Math.Cos(b) * mps * i / 110540.0; lon = lon0 + Math.Sin(b) * mps * i / (111320.0 * Math.Cos(lat0 * Math.PI / 180));
+                phase = tag; Fix(lat, lon, acc); for (float t = 0; t < 1f; t += Time.unscaledDeltaTime) { Row(); yield return null; }
+            }
+            yield return new WaitForSecondsRealtime(3f);   // let Adam catch the last fix
+            Log("GPSPROBE " + tag + " end: " + AdamErr(lat, lon)); Snap(tag); Close(tag);
+            lastLat = lat; lastLon = lon;
+        }
+        double lastLat, lastLon;
+        /// Probe helper: a real building GERS id near lon/lat from the street tile's sidecar, as "guid|lat,\"lon\":lon" of its first ring vertex.
+        async System.Threading.Tasks.Task<string> FirstBuildingId(double lon, double lat)
+        {
+            double fx, fy; BwTile.LonLatToTile(lon, lat, 16, out fx, out fy); int x = (int)fx, y = (int)fy; var ct = System.Threading.CancellationToken.None;
+            var got = await Streamer.Source.GetTile(16, x, y, ct); if (got.Data == null) return null;
+            var t = BwTile.Decode(got.Data); var sc = await Streamer.Source.GetSidecar(x, y, ct); if (sc == null) return null; t.ApplySidecar(sc);
+            BwBuilding best = null; foreach (var b in t.Buildings) if (b.Id != Guid.Empty && b.Rings.Count > 0 && (best == null || b.Height > best.Height)) best = b;
+            if (best == null) return null;
+            float cx = 0, cy = 0; var r = best.Rings[0]; int k = r.Length / 2; for (int i = 0; i < k; i++) { cx += r[2 * i]; cy += r[2 * i + 1]; } cx /= k; cy /= k;
+            double blon, blat; BwFrame.At(t.Lon0, t.Lat0, 0).ToLonLat(cx, cy, out blon, out blat);
+            return best.Id.ToString() + "|" + blat.ToString("F7", CultureInfo.InvariantCulture) + ",\"lon\":" + blon.ToString("F7", CultureInfo.InvariantCulture);
+        }
+        IEnumerator GpsProbe()
+        {
+            dir = Path.Combine(LakeshoreDevice.EvidenceDir(), "national-gps"); Directory.CreateDirectory(dir);
+            csv = new StringBuilder("t_s,frame_ms,phase,hag_m,pending,street,overview,regional,commit_ms,fetches,fetch_kb,cache_hits,pack_hits,misses,failures,alloc_mb,gc0,thermal\n");
+            flightT0 = Time.realtimeSinceStartup; phase = "gps";
+            Log("GPSPROBE start " + LakeshoreDevice.DeviceLine());
+            // 1. no fix yet, then a coarse fix: honest states
+            yield return new WaitForSecondsRealtime(2f); Log("GPSPROBE before any fix: pill '" + PillText() + "'");
+            Fix(43.0747, -89.3842, 120f); yield return new WaitForSecondsRealtime(1.5f); Log("GPSPROBE coarse fix: pill '" + PillText() + "' state " + MadisonAdamZoom.GpsState);
+            // 2. Capitol Square, walk 150 m east on King St: Madison world, Madison frame
+            yield return Walk("madison-walk", 43.07472, -89.38417, 120, 1.4f, 60, 6f);
+            // 3. Mount Horeb (38 km away): first national fix -> JumpTo, Madison hidden, z16 ground
+            Fix(43.0086, -89.7385, 8f); yield return new WaitForSecondsRealtime(0.2f);
+            Log("GPSPROBE jump mount-horeb +0.2 s: " + AdamErr(43.0086, -89.7385));
+            yield return new WaitForSecondsRealtime(4f); Log("GPSPROBE jump mount-horeb +4 s: " + AdamErr(43.0086, -89.7385)); Snap("mount-horeb-arrive"); Close("mount-horeb-arrive");
+            // 4. drive 3.6 km west at 25 m/s: floating origin re-anchors past 2.5 km, Adam stays on the fix
+            yield return Walk("mount-horeb-drive", 43.0086, -89.7385, 270, 25f, 145, 5f);
+            // 4b. M3 markers at Mount Horeb: an event on the ground, an event on a real building's roof (GERS id from the street sidecar),
+            //     a side quest, an approximate item (must stay hidden), an ended event (hidden) and a stale snapshot (dropped)
+            {
+                string gers = null; var t0 = Time.realtimeSinceStartup;
+                var task = FirstBuildingId(lastLon, lastLat); while (!task.IsCompleted && Time.realtimeSinceStartup - t0 < 10f) yield return null;
+                if (task.IsCompleted && !task.IsFaulted) gers = task.Result;
+                Log("GPSPROBE marker test GERS " + (gers ?? "none"));
+                string now = DateTime.UtcNow.AddMinutes(-30).ToString("o"), later = DateTime.UtcNow.AddHours(2).ToString("o"), ended = DateTime.UtcNow.AddHours(-1).ToString("o");
+                Func<double, double, string> ll = (de, dn) => (lastLat + dn / 110540.0).ToString("F7", CultureInfo.InvariantCulture) + ",\"lon\":" + (lastLon + de / (111320.0 * Math.Cos(lastLat * Math.PI / 180))).ToString("F7", CultureInfo.InvariantCulture);
+                string items = "{\"type\":\"event\",\"id\":\"probe-event-ground\",\"title\":\"Probe concert\",\"subtitle\":\"Now · until 9 PM\",\"lat\":" + ll(40, 60) + ",\"startsAt\":\"" + now + "\",\"endsAt\":\"" + later + "\",\"status\":\"active\",\"actionKind\":\"openEvent\"}"
+                    + (gers != null ? ",{\"type\":\"event\",\"id\":\"probe-event-roof\",\"title\":\"Probe rooftop event\",\"subtitle\":\"Tonight 8 PM\",\"placeRef\":\"" + gers.Split('|')[0] + "\",\"lat\":" + gers.Split('|')[1] + ",\"startsAt\":\"" + later + "\",\"status\":\"active\",\"actionKind\":\"openEvent\"}" : "")
+                    + ",{\"type\":\"sideQuest\",\"id\":\"probe-quest\",\"title\":\"Probe side quest\",\"subtitle\":\"Walk to the overlook\",\"lat\":" + ll(-50, 30) + ",\"status\":\"active\",\"actionKind\":\"openQuest\"}"
+                    + ",{\"type\":\"event\",\"id\":\"probe-approx\",\"title\":\"Approximate\",\"lat\":" + ll(0, 90) + ",\"startsAt\":\"" + now + "\",\"status\":\"active\",\"approximate\":true}"
+                    + ",{\"type\":\"event\",\"id\":\"probe-ended\",\"title\":\"Ended\",\"lat\":" + ll(-20, -40) + ",\"startsAt\":\"" + ended + "\",\"endsAt\":\"" + ended + "\",\"status\":\"active\"}";
+                long rq = BwNationalMarkers.LastRequest + 10;
+                SetMapItemsJson("{\"schema\":\"bluworld.map.snapshot/2\",\"requestId\":" + rq + ",\"feedState\":\"live\",\"items\":[" + items + "]}");
+                SetMapItemsJson("{\"schema\":\"bluworld.map.snapshot/2\",\"requestId\":" + (rq - 1) + ",\"feedState\":\"live\",\"items\":[]}");
+                yield return new WaitForSecondsRealtime(4f);
+                Log("GPSPROBE markers: shown " + BwNationalMarkers.Shown + " hidden " + BwNationalMarkers.Hidden + " dropped " + BwNationalMarkers.Dropped + " on roofs " + BwNationalMarkers.RoofPlaced);
+                if (MadisonAdamZoom.Instance != null) MadisonAdamZoom.Instance.SetCamDistance(180f); yield return new WaitForSecondsRealtime(2.5f); Snap("mount-horeb-markers-180m");
+                if (MadisonAdamZoom.Instance != null) MadisonAdamZoom.Instance.SetCamDistance(14f);
+            }
+            // 5. walk on in Minneapolis (jump > 5 km through the same path)
+            Fix(44.9778, -93.2650, 6f); yield return new WaitForSecondsRealtime(5f); Log("GPSPROBE minneapolis +5 s: " + AdamErr(44.9778, -93.2650));
+            yield return Walk("minneapolis-walk", 44.9778, -93.2650, 0, 1.4f, 40, 6f);
+            // 6. Recenter (host button) after panning away
+            if (MadisonAdamZoom.Instance != null) MadisonAdamZoom.Instance.Recenter(); yield return new WaitForSecondsRealtime(2f); Snap("minneapolis-recenter");
+            // 7. back home: Capitol again, Madison world shown, exact frame
+            Fix(43.07472, -89.38417, 6f); yield return new WaitForSecondsRealtime(5f); Log("GPSPROBE home +5 s: " + AdamErr(43.07472, -89.38417)); Snap("home-capitol"); Close("home");
+            File.WriteAllText(Path.Combine(dir, "frames.csv"), csv.ToString()); File.WriteAllText(Path.Combine(dir, "summary.txt"), string.Join("\n", summary));
+            phase = "done"; Status = "gps probe done"; Log("GPSPROBE done in " + (Time.realtimeSinceStartup - flightT0).ToString("F0") + " s");
+        }
+
+        // ---------------- scripted flight ----------------
+        IEnumerator Flight()
+        {
+            dir = Path.Combine(LakeshoreDevice.EvidenceDir(), "national");
+            Directory.CreateDirectory(dir);
+            csv = new StringBuilder("t_s,frame_ms,phase,hag_m,pending,street,overview,regional,commit_ms,fetches,fetch_kb,cache_hits,pack_hits,misses,failures,alloc_mb,gc0,thermal\n");
+            Log("NATIONAL_FLIGHT start " + LakeshoreDevice.DeviceLine());
+            var zoom = MadisonAdamZoom.Instance; zoom.enabled = false;
+            var ufo = MadisonUfo.Instance != null ? MadisonUfo.Instance.gameObject : null; bool ufoOn = ufo != null && ufo.activeSelf; if (ufo != null) ufo.SetActive(false);   // Madison event markers would scale up at 100+ km   // the flight drives the camera; handed back at the end
+            flightT0 = Time.realtimeSinceStartup;
+
+            // 1. Capitol alignment: the national frame against the Madison frame, then a look from 900 m and 12 km
+            {
+                double e, n; BwFrame.At(MadLon, MadLat, 261.526).ToEN(-89.384167, 43.074722, out e, out n);
+                Log("ALIGN capitol published 43.074722,-89.384167 -> national EN " + e.ToString("F2") + "," + n.ToString("F2") + " vs Madison LakeshoreStateBlock (1326.78,-264.72), OSM cross MadisonOverview.Capitol " + MadisonOverview.Capitol);
+            }
+            var cap = MadisonOverview.Capitol;
+            yield return Hold("capitol-900m", cap, 900f, 50f, 20f, 25f);
+            {
+                float ng; double lon, lat; Streamer.WorldToLonLat(MadisonRegionStreamer.Root + new Vector3(cap.x, 0, cap.y), out lon, out lat);
+                bool ok = Streamer.TryGroundY(lon, lat, out ng); var hf = MadisonOverview.HeightAt; float mg = hf != null ? hf(cap.x, cap.y) : float.NaN;
+                Log("ALIGN capitol ground national=" + (ok ? (ng + Streamer.levelDrop[1]).ToString("F1") : "n/a") + " m (z12 ground, drop removed) madison overview=" + mg.ToString("F1") + " m (both above h0 261.526)");
+            }
+            yield return Hold("madison-12km", cap + new Vector2(0, -9000f), 12000f, 55f, 0f, 30f);
+            yield return Hold("madison-west-edge-3km", new Vector2(MadisonRect.xMin + 1500f, -300f), 3000f, 40f, 270f, 25f);
+
+            // 2. out of town: Capitol -> Mount Horeb at 400 m above ground, 220 m/s
+            {
+                double he, hn; BwFrame.At(MadLon, MadLat, 0).ToEN(-89.7379, 43.0086, out he, out hn); var horeb = new Vector2((float)he, (float)hn);
+                phase = "fly-west"; Mark(); var a = cap; float dist = (horeb - a).magnitude, s = 0; var dirv = (horeb - a).normalized; float yaw = Mathf.Atan2(dirv.x, dirv.y) * Mathf.Rad2Deg; bool mid = false;
+                while (s < dist) { s = Mathf.Min(dist, s + 220f * Dt()); Pose(a + dirv * s, 400f, 30f, yaw); if (!mid && s > dist * .5f) { mid = true; Snap("fly-west-mid-400m"); } Row(); yield return null; }
+                Close("fly-west " + (dist / 1000f).ToString("F1") + " km at 220 m/s");
+                yield return Hold("mount-horeb-400m", horeb, 400f, 30f, yaw, 30f);
+                yield return Hold("mount-horeb-150m", horeb, 150f, 18f, yaw, 30f);
+                // 3. climb to 250 km
+                phase = "climb"; Mark(); float t = 0, T = 40f; int k = 0; float[] marks = { 2000f, 20000f, 120000f };
+                while (t < T) { t += Dt(); float h = Mathf.Exp(Mathf.Lerp(Mathf.Log(150f), Mathf.Log(250000f), Mathf.SmoothStep(0, 1, t / T))); float p = Mathf.Lerp(18f, 89f, Mathf.Clamp01(t / T * 1.3f)); Pose(horeb, h, p, yaw);
+                    if (k < marks.Length && h >= marks[k]) { Snap("climb-" + (marks[k] / 1000f) + "km"); k++; } Row(); yield return null; }
+                Close("climb 150 m -> 250 km in " + T + " s");
+                yield return Hold("altitude-250km", horeb, 250000f, 89f, yaw, 40f);
+            }
+
+            // 4. jumps
+            yield return Jump("minneapolis", -93.2650, 44.9778);
+            yield return Jump("anchorage", -149.9003, 61.2181);
+            // 5. back to Madison (exact Madison origin -> the Madison world lines up again)
+            Streamer.JumpTo(MadLon, MadLat); SetAway(false);
+            yield return Hold("madison-return-900m", cap, 900f, 50f, 20f, 30f);
+
+            float total = Time.realtimeSinceStartup - flightT0;
+            Log("NATIONAL_FLIGHT done in " + total.ToString("F0") + " s; " + Counters());
+            File.WriteAllText(Path.Combine(dir, "frames.csv"), csv.ToString());
+            File.WriteAllText(Path.Combine(dir, "summary.txt"), string.Join("\n", summary) + "\n");
+            phase = "done"; Status = "flight done";
+            if (ufo != null) ufo.SetActive(ufoOn);
+            zoom.enabled = true;   // hand the camera back to the Madison map
+        }
+
+        IEnumerator Jump(string tag, double lon, double lat)
+        {
+            phase = "jump-" + tag; Mark(); float t0 = Time.realtimeSinceStartup;
+            Streamer.JumpTo(lon, lat); SetAway(true);
+            float coarse = -1; float g;
+            while (Time.realtimeSinceStartup - t0 < 60f)
+            {
+                if (coarse < 0 && Streamer.TryGroundY(lon, lat, out g)) coarse = Time.realtimeSinceStartup - t0;
+                Pose(Vector2.zero, 1500f, 50f, 20f); Row();
+                if (coarse >= 0 && Streamer.Pending == 0 && Streamer.LoadedStreet > 0) break;
+                yield return null;
+            }
+            float settle = Time.realtimeSinceStartup - t0;
+            Close("jump " + tag + ": coarse ground " + (coarse < 0 ? "none" : (coarse * 1000f).ToString("F0") + " ms") + ", 1500 m view settled " + settle.ToString("F2") + " s");
+            Snap(tag + "-1500m");
+            yield return Hold(tag + "-300m", Vector2.zero, 300f, 22f, 20f, 40f);
+        }
+
+        // Park the camera over a ground point (local EN), wait for the tiles around it to settle (Pending == 0), log, take a still.
+        IEnumerator Hold(string tag, Vector2 en, float h, float pitch, float yaw, float timeout)
+        {
+            phase = tag; Mark(); float t0 = Time.realtimeSinceStartup; int calm = 0;
+            while (Time.realtimeSinceStartup - t0 < timeout)
+            {
+                Pose(en, h, pitch, yaw); Row();
+                calm = Streamer.Pending == 0 ? calm + 1 : 0; if (calm > 20) break;
+                yield return null;
+            }
+            Close(tag + " settled " + (calm > 20 ? (Time.realtimeSinceStartup - t0).ToString("F2") + " s" : "NOT in " + timeout + " s (pending " + Streamer.Pending + ")"));
+            Snap(tag);
+        }
+
+        // Camera looking at a ground point (local EN) from height h above the ground there, pitched down.
+        void Pose(Vector2 en, float h, float pitch, float yaw)
+        {
+            double lon, lat; var wp = MadisonRegionStreamer.Root + new Vector3(en.x, 0, en.y); Streamer.WorldToLonLat(wp, out lon, out lat);
+            float g; if (!Streamer.TryGroundY(lon, lat, out g)) { var hf = MadisonOverview.HeightAt; g = (!away && hf != null && !float.IsNaN(hf(en.x, en.y))) ? hf(en.x, en.y) : 0f; }
+            var rot = Quaternion.Euler(pitch, yaw, 0); var focus = wp + new Vector3(0, g, 0);
+            float back = h / Mathf.Max(Mathf.Tan(pitch * Mathf.Deg2Rad), .05f);
+            var fwd = rot * Vector3.forward; var flat = new Vector3(fwd.x, 0, fwd.z); if (flat.sqrMagnitude > 1e-6f) flat.Normalize();
+            cam.transform.SetPositionAndRotation(focus + Vector3.up * h - flat * back, rot);
+            float d = Mathf.Sqrt(h * h + back * back);
+            cam.nearClipPlane = Mathf.Clamp(d * .01f, .3f, 3000f); cam.farClipPlane = Mathf.Clamp(d * 30f, 6000f, 6000000f);
+            RenderSettings.fog = h < 100000f; RenderSettings.fogMode = FogMode.Linear;
+            RenderSettings.fogStartDistance = Mathf.Max(2500f, d * 2.5f); RenderSettings.fogEndDistance = Mathf.Max(30000f, d * 16f);
+            cam.cullingMask = away ? (1 << TileLayer) : ~0;
+        }
+
+        void SetAway(bool a)
+        {
+            away = a; Away = a;
+            if (MadisonOverview.Root) MadisonOverview.Root.SetActive(!a);   // street regions are culled by the camera mask while away
+            Log("NATIONAL away=" + a);
+        }
+
+        // ---------------- M2: the live map anywhere (used by MadisonAdamZoom's GPS step) ----------------
+        public static bool Ready { get { return Instance != null && Instance.Streamer != null; } }
+        public static bool Away;
+        /// First fix outside Madison: anchor the national world on it and hide the Madison world.
+        public static void GoAway(double lon, double lat) { if (!Ready) return; Instance.Streamer.JumpTo(lon, lat); Instance.SetAway(true); }
+        /// Back inside the packaged Madison map: anchor on the Madison origin again (exact Madison frame) and show the Madison world.
+        public static void ComeHome() { if (!Ready) return; Instance.Streamer.JumpTo(MadLon, MadLat); Instance.SetAway(false); }
+        /// Floating origin while away (Adam walked/drove far from the anchor).
+        public static void Reanchor(double lon, double lat) { if (!Ready) return; Instance.Streamer.JumpTo(lon, lat); Reanchors++; }
+        public static int Reanchors;
+        public static Vector2 ToEN(double lon, double lat) { double e, n; Instance.Streamer.LonLatToLocalEN(lon, lat, out e, out n); return new Vector2((float)e, (float)n); }
+        public static void ToLonLat(Vector2 en, out double lon, out double lat) { Instance.Streamer.LocalENToLonLat(en.x, en.y, out lon, out lat); }
+        /// National ground (streamer-local y, same as Madison world y) under local EN; NaN until a level covering it has loaded.
+        public static float GroundEN(Vector2 en)
+        {
+            if (!Ready) return float.NaN; double lon, lat; ToLonLat(en, out lon, out lat); float g;
+            return Instance.Streamer.TryGroundY(lon, lat, out g) ? g : float.NaN;
+        }
+
+        // M3: map snapshot v2 (events + side quests anywhere). Kept until the streamer exists.
+        public BwNationalMarkers Markers; string pendingItems;
+        public void SetMapItemsJson(string json) { if (Markers != null) Markers.Apply(json); else pendingItems = json; }
+        // M6: route ribbon from native MKDirections (bluworld.map.route/1); active=false clears it (Cancel route / arrival)
+        public BwRoute Route; string pendingRoute;
+        public void SetRouteJson(string json) { if (Route != null) Route.Apply(json); else pendingRoute = json; }
+
+        // honest location states for the pill: denied/restricted come from the host app (native owns permission)
+        public static string LocationPermission = "unknown";
+        public void SetLocationState(string s) { LocationPermission = string.IsNullOrEmpty(s) ? "unknown" : s.Trim().ToLowerInvariant(); Log("NATIONAL location permission=" + LocationPermission); }
+        /// Host "Recenter" button: fly back to Adam (the player's position).
+        public void Recenter(string _) { if (MadisonAdamZoom.Instance != null) MadisonAdamZoom.Instance.Recenter(); Log("NATIONAL recenter"); }
+
+        public static string PillText()
+        {
+            if (LocationPermission == "denied" || LocationPermission == "restricted") return "Location is off · showing Madison";
+            var st = MadisonAdamZoom.GpsState; float age = MadisonAdamZoom.GpsAt > 0 ? Time.realtimeSinceStartup - MadisonAdamZoom.GpsAt : -1;
+            if (MadisonAdamZoom.GpsFixes == 0) return "Finding you…";
+            if (age > 30f) return "Location paused · last fix " + (int)age + " s ago";
+            if (st == "coarse") return "Weak GPS (±" + Mathf.RoundToInt(MadisonAdamZoom.GpsAcc) + " m) · waiting for a better fix";
+            if (st == "outside-map") return "Outside the map area";
+            if (Away && Ready && Instance.Streamer.Pending > 0 && float.IsNaN(GroundEN(Vector2.zero))) return "Loading the map around you…";
+            return null;
+        }
+
+        // M7 heat governor (phone only). The phone profile renders full native resolution, 4x MSAA and High soft shadows; 450 showed
+        // the GPU at ~29 ms/frame and "serious" within minutes. Full quality while cool; step down as soon as iOS reports fair/serious,
+        // step back up one level only after HeatCoolS seconds below it (no flapping).
+        public static int HeatLevel; public static float HeatCoolS = 90f;
+        public static readonly float[] HeatScale = { 1f, .8f, .66f };
+        static readonly int[] HeatMsaa = { 4, 2, 2 };
+        static readonly float[] HeatShadowM = { 40f, 30f, 22f };
+        static readonly LightShadowResolution[] HeatShadowRes = { LightShadowResolution.High, LightShadowResolution.Medium, LightShadowResolution.Low };
+        int nativeW, nativeH; float heatBelowSince = -1f, nextHeatCheck;
+        static int ThermalLevel() { switch (LakeshoreTouchWalk.Thermal()) { case "fair": return 1; case "serious": case "critical": return 2; default: return 0; } }
+
+        void HeatTick()
+        {
+            if (!Application.isMobilePlatform || Application.isEditor || Time.realtimeSinceStartup < nextHeatCheck) return;
+            nextHeatCheck = Time.realtimeSinceStartup + 2f;
+            if (nativeW == 0) { nativeW = Screen.width; nativeH = Screen.height; }
+            int t = ThermalLevel(), want = HeatLevel;
+            if (t > HeatLevel) { want = t; heatBelowSince = -1f; }
+            else if (t < HeatLevel)
+            {
+                if (heatBelowSince < 0f) heatBelowSince = Time.realtimeSinceStartup;
+                if (Time.realtimeSinceStartup - heatBelowSince > HeatCoolS) { want = HeatLevel - 1; heatBelowSince = -1f; }
+            }
+            else heatBelowSince = -1f;
+            if (want != HeatLevel) ApplyHeat(want, t);
+        }
+
+        void ApplyHeat(int level, int thermal)
+        {
+            HeatLevel = level;
+            int w = Mathf.RoundToInt(nativeW * HeatScale[level]), h = Mathf.RoundToInt(nativeH * HeatScale[level]);
+            Screen.SetResolution(w, h, true);
+            QualitySettings.antiAliasing = HeatMsaa[level];
+            QualitySettings.shadowDistance = HeatShadowM[level];
+            var sun = RenderSettings.sun; if (sun != null) sun.shadowResolution = HeatShadowRes[level];
+            Log("NATIONAL heat level " + level + " (thermal " + thermal + "): " + w + "x" + h + " of " + nativeW + "x" + nativeH + ", MSAA " + HeatMsaa[level] + ", shadows " + HeatShadowM[level] + " m " + HeatShadowRes[level]);
+        }
+
+        int lastTouchFrame; Vector3 lastCamPos; float stillSince;
+        readonly List<float> liveMs = new List<float>(); float nextLiveLog;
+        void LiveStats()
+        {
+            if (Mode == "flight") return;
+            liveMs.Add(Time.unscaledDeltaTime * 1000f);
+            if (Time.realtimeSinceStartup < nextLiveLog) return;
+            nextLiveLog = Time.realtimeSinceStartup + 30f;
+            if (liveMs.Count == 0) return;
+            var a = liveMs.ToArray(); Array.Sort(a); int n = a.Length; liveMs.Clear();
+            Log("NATIONAL live frames " + n + " p50 " + a[n / 2].ToString("F1") + " p95 " + a[Mathf.Min(n - 1, (int)(n * .95f))].ToString("F1") + " ms | target " + Application.targetFrameRate + " | " + Screen.width + "x" + Screen.height + " | " + (Streamer != null ? Counters() : "thermal " + LakeshoreTouchWalk.Thermal() + " heat L" + HeatLevel));
+        }
+
+        void Update()
+        {
+            HeatTick();
+            LiveStats();
+            if (!Ready) return;
+            // markers are Madison-only until the national snapshot (M3): keep them hidden while the world is anchored elsewhere
+            if (Away && MadisonUfo.Instance != null) foreach (Transform c in MadisonUfo.Instance.transform) if (c.gameObject.activeSelf) c.gameObject.SetActive(false);
+            if (!Away && wasAway && MadisonUfo.Instance != null) foreach (Transform c in MadisonUfo.Instance.transform) c.gameObject.SetActive(true);
+            wasAway = Away;
+            // M2 heat: 30 fps while nothing moves (no touch, camera still, nothing streaming), 60 the moment anything does
+            if (Mode == "flight" && phase != "done") return;
+            var c0 = Camera.main; if (c0 == null) return;
+            bool moving = Input.touchCount > 0 || Input.GetMouseButton(0) || (c0.transform.position - lastCamPos).sqrMagnitude > 0.0004f || Streamer.Pending > 0;
+            lastCamPos = c0.transform.position;
+            if (moving) stillSince = Time.realtimeSinceStartup;
+            int want = Time.realtimeSinceStartup - stillSince > 1.5f ? IdleFps : 60;
+            if (Application.targetFrameRate != want) Application.targetFrameRate = want;
+        }
+        bool wasAway; public static int IdleFps = 30;
+
+        // The tile palette is authored for neutral light; under the Madison golden-hour sun (1.3-1.45) and post grade it washes out
+        // to pale yellow. These tints bring it to the Madison overview's tone at the handover edge (editor-tuned; check on the phone).
+        public static Color GroundTint = new Color(.60f, .60f, .56f), BuildingTint = new Color(.72f, .72f, .72f), WaterTint = new Color(.55f, .60f, .75f), TreeTint = new Color(.75f, .75f, .70f);
+        static void Tint(Material m, Color c) { if (m != null) m.SetColor("_Tint", c); }
+        public static void Retint() { var s = Instance != null ? Instance.Streamer : null; if (s == null) return; Tint(s.groundMat, GroundTint); Tint(s.roadMat, GroundTint); Tint(s.waterMat, WaterTint); Tint(s.wallMat, BuildingTint); Tint(s.roofMat, BuildingTint); Tint(s.treeMat, TreeTint); }
+
+        static float Dt() { return Mathf.Min(Time.unscaledDeltaTime, .05f); }
+
+        void Row()
+        {
+            float ms = Time.unscaledDeltaTime * 1000f; phaseMs.Add(ms); var s = Streamer.Source; var ci = CultureInfo.InvariantCulture;
+            csv.Append((Time.realtimeSinceStartup - flightT0).ToString("F3", ci)).Append(',').Append(ms.ToString("F2", ci)).Append(',').Append(phase).Append(',')
+               .Append(Streamer.HeightAboveGround.ToString("F0", ci)).Append(',').Append(Streamer.Pending).Append(',').Append(Streamer.LoadedStreet).Append(',').Append(Streamer.LoadedOverview).Append(',').Append(Streamer.LoadedRegional).Append(',')
+               .Append(Streamer.LastCommitMs.ToString("F2", ci)).Append(',').Append(s.Fetches).Append(',').Append(s.FetchBytes / 1024).Append(',').Append(s.CacheHits).Append(',').Append(s.PackHits).Append(',').Append(s.Misses).Append(',').Append(s.Failures).Append(',')
+               .Append((Profiler.GetTotalAllocatedMemoryLong() / 1048576f).ToString("F0", ci)).Append(',').Append(GC.CollectionCount(0)).Append(',').Append(LakeshoreTouchWalk.Thermal()).Append('\n');
+            Status = phase + " h=" + Streamer.HeightAboveGround.ToString("F0") + " pending=" + Streamer.Pending + " loaded=" + Streamer.LoadedStreet + "/" + Streamer.LoadedOverview + "/" + Streamer.LoadedRegional + " " + ms.ToString("F1") + " ms";
+        }
+
+        void Mark() { phaseMs.Clear(); }
+        void Close(string what)
+        {
+            var a = phaseMs.ToArray(); Array.Sort(a); int n = a.Length; int o33 = 0; foreach (var x in a) if (x > 33.4f) o33++;
+            string st = n == 0 ? "no frames" : "frames " + n + " p50 " + a[n / 2].ToString("F1") + " p95 " + a[Mathf.Min(n - 1, (int)(n * .95f))].ToString("F1") + " max " + a[n - 1].ToString("F1") + " ms, >33 ms " + o33;
+            string line = "PHASE " + what + " | " + st + " | loaded " + Streamer.LoadedStreet + "/" + Streamer.LoadedOverview + "/" + Streamer.LoadedRegional + " pending " + Streamer.Pending + " | " + Counters();
+            summary.Add(line); Log(line); phaseMs.Clear();
+        }
+        string Counters() { var s = Streamer.Source; return "fetches " + s.Fetches + " (" + (s.FetchBytes / 1048576f).ToString("F1") + " MB) cache " + s.CacheHits + " pack " + s.PackHits + " 404 " + s.Misses + " fail " + s.Failures + " alloc " + (Profiler.GetTotalAllocatedMemoryLong() / 1048576f).ToString("F0") + " MB thermal " + LakeshoreTouchWalk.Thermal() + " heat L" + HeatLevel; }
+
+        /// Editor/QA: a still from the map camera into Evidence/national-qa.
+        public static string SnapNow(string tag)
+        {
+            if (Instance == null) return "no host"; var h = Instance; if (h.cam == null) h.cam = Camera.main;
+            h.dir = Path.Combine(LakeshoreDevice.EvidenceDir(), "national-qa"); Directory.CreateDirectory(h.dir); h.Snap(tag); return Path.Combine(h.dir, "national-" + tag + ".png");
+        }
+        void Snap(string tag)
+        {
+            try
+            {
+                int w = 720, h = 1280; var rt = RenderTexture.GetTemporary(w, h, 24); var old = cam.targetTexture; cam.targetTexture = rt; cam.Render(); cam.targetTexture = old;
+                var prev = RenderTexture.active; RenderTexture.active = rt; var tex = new Texture2D(w, h, TextureFormat.RGB24, false); tex.ReadPixels(new Rect(0, 0, w, h), 0, 0); tex.Apply(); RenderTexture.active = prev; RenderTexture.ReleaseTemporary(rt);
+                File.WriteAllBytes(Path.Combine(dir, "national-" + tag + ".png"), tex.EncodeToPNG()); Destroy(tex);
+            }
+            catch (Exception ex) { Log("SNAP fail " + tag + " " + ex.Message); }
+        }
+
+        static void Log(string line) { LakeshoreDevice.Trace(line); }
+
+        static GUIStyle pill;
+        void OnGUI()
+        {
+            if (Mode == "on" || phase == "done")
+            {
+                var t = PillText(); if (t == null) return;
+                if (pill == null) { pill = new GUIStyle(GUI.skin.box) { fontSize = Mathf.RoundToInt(15 * Mathf.Max(1f, Screen.dpi / 163f)), alignment = TextAnchor.MiddleCenter }; pill.normal.textColor = Color.white; }
+                var sz = pill.CalcSize(new GUIContent(t)); float w = sz.x + 40, h = sz.y + 18;
+                GUI.Box(new Rect((Screen.width - w) / 2, Screen.height * 0.14f, w, h), t, pill); return;
+            }
+            if (Mode != "flight" || string.IsNullOrEmpty(Status)) return;
+            GUI.Label(new Rect(12, Screen.height - 60, Screen.width - 24, 50), "<size=22><color=#ffffff>NATIONAL MAP TEST  " + Status + "</color></size>");
+        }
+    }
+}

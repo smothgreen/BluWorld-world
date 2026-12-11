@@ -1,0 +1,251 @@
+// BwNationalMarkers: M3 map snapshot v2 ("bluworld.map.snapshot/2") drawn on the national world, anywhere in the US.
+// Native owns auth, reads, cache, times and navigation; this only renders the items it is given and returns (type, id) on tap
+// through the same BW_UfoAction bridge the Madison UFO markers use. Inside the crafted Madison world the Madison UFO markers
+// (snapshot v1) stay in charge; these show while the world is anchored outside Madison.
+//
+// Placement: an item with a placeRef (Overture GERS building id) hovers above that building's roof, found through the street
+// tile's .bwib sidecar. Otherwise it sits on the ground at its lat/lon. Items marked approximate are never drawn (no guessed pins).
+// Timed events and evergreen side quests look different: events are cyan beacons with a beam to the ground and show their time,
+// side quests are gold diamonds that slowly turn.
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+using UnityEngine;
+using BluWorld.MadisonLab;
+
+namespace BluWorld.World
+{
+    public sealed class BwNationalMarkers : MonoBehaviour
+    {
+        public const string Schema = "bluworld.map.snapshot/2";
+
+        [Serializable] public sealed class ViewJson { public double lat, lon; public float radiusM; }
+        [Serializable] public sealed class ItemJson
+        {
+            public string type, id, title, subtitle, placeRef, startsAt, endsAt, status, actionKind;
+            public double lat, lon; public bool approximate;
+        }
+        [Serializable] public sealed class SnapJson { public string schema, feedState; public long requestId; public ViewJson viewport; public ItemJson[] items; }
+
+        sealed class Item
+        {
+            public ItemJson j; public bool isEvent; public GameObject root; public Transform head, beam; public Renderer headR;
+            public float roofY = float.NaN; public bool roofTried; public float y = float.NaN; public Vector3 local; public float sc = 1f;
+        }
+
+        public BwWorldStreamer Streamer;
+        public static long LastRequest; public static int Shown, Hidden, Dropped, RoofPlaced, Taps; public static string FeedState = "none", LastLog = "";
+        readonly List<Item> items = new List<Item>();
+        static Mesh diamond, disc, beamMesh; static Material eventMat, questMat, beamMat;
+        CancellationTokenSource cts = new CancellationTokenSource();
+
+#if UNITY_IOS && !UNITY_EDITOR
+        [DllImport("__Internal")] internal static extern void BW_UfoAction(string type, string id);
+#else
+        internal static void BW_UfoAction(string type, string id) { }
+#endif
+        public static Action<string, string> OnAction;
+
+        void OnDestroy() { cts.Cancel(); }
+
+        /// Host -> Unity. A snapshot at or below the last applied requestId is a late answer to an older request: dropped.
+        public void Apply(string json)
+        {
+            SnapJson s;
+            try { s = JsonUtility.FromJson<SnapJson>(json); } catch (Exception e) { Log("MAP2 bad json " + e.Message); return; }
+            if (s == null || s.schema != Schema) { Log("MAP2 wrong schema " + (s != null ? s.schema : "null")); return; }
+            if (s.requestId <= LastRequest) { Dropped++; Log("MAP2 dropped stale request=" + s.requestId + " last=" + LastRequest); return; }
+            LastRequest = s.requestId; FeedState = string.IsNullOrEmpty(s.feedState) ? "live" : s.feedState;
+            var keep = new Dictionary<string, ItemJson>(); Hidden = 0; var now = DateTime.UtcNow; var why = new List<string>();
+            if (s.items != null) foreach (var it in s.items)
+                {
+                    string r = Reject(it, now); if (r != null) { Hidden++; why.Add((it != null ? Short(it.id) : "?") + ": " + r); continue; }
+                    keep[it.type + ":" + it.id] = it;
+                }
+            for (int i = items.Count - 1; i >= 0; i--)
+            {
+                var k = items[i].j.type + ":" + items[i].j.id; ItemJson nj;
+                if (!keep.TryGetValue(k, out nj)) { Destroy(items[i].root); items.RemoveAt(i); continue; }
+                bool moved = nj.lat != items[i].j.lat || nj.lon != items[i].j.lon || nj.placeRef != items[i].j.placeRef;
+                items[i].j = nj; if (moved) { items[i].roofTried = false; items[i].roofY = float.NaN; items[i].y = float.NaN; }
+                keep.Remove(k);
+            }
+            foreach (var j in keep.Values) items.Add(Make(j));
+            Shown = items.Count;
+            Log("MAP2 request=" + s.requestId + " state=" + FeedState + " shown=" + Shown + " (events " + items.FindAll(x => x.isEvent).Count + ", side quests " + items.FindAll(x => !x.isEvent).Count + ") hidden=" + Hidden + (why.Count > 0 ? " [" + string.Join("; ", why) + "]" : ""));
+        }
+
+        static string Short(string id) { return id != null && id.Length > 6 ? id.Substring(0, 6) + "…" : id; }
+
+        static string Reject(ItemJson it, DateTime now)
+        {
+            if (it == null || string.IsNullOrEmpty(it.id) || string.IsNullOrEmpty(it.type)) return "no id/type";
+            if (it.type != "event" && it.type != "sideQuest") return "unknown type " + it.type;
+            if (it.approximate) return "approximate location";
+            if (Math.Abs(it.lat) < 1e-6 && Math.Abs(it.lon) < 1e-6) return "no coordinate";
+            if (it.status == "cancelled" || it.status == "removed" || it.status == "ended") return it.status;
+            if (it.type == "event")
+            {
+                DateTime st, en;
+                if (!Parse(it.startsAt, out st)) return "no start time";
+                if (!Parse(it.endsAt, out en)) en = st.AddHours(3);
+                if (en < now) return "ended";
+            }
+            return null;
+        }
+        static bool Parse(string s, out DateTime d)
+        {
+            d = default(DateTime);
+            return !string.IsNullOrEmpty(s) && DateTime.TryParse(s, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out d);
+        }
+
+        // ---------------- visuals ----------------
+        static void Assets()
+        {
+            if (diamond != null) return;
+            var sh = Shader.Find("Unlit/Color");
+            eventMat = new Material(sh) { color = new Color(.25f, .9f, 1f) };
+            questMat = new Material(sh) { color = new Color(1f, .78f, .2f) };
+            beamMat = new Material(Shader.Find("Sprites/Default")) { color = new Color(.35f, .9f, 1f, .35f) };
+            // diamond (octahedron), disc (flat 24-gon with a rim), beam (open cylinder)
+            diamond = new Mesh { name = "bw-diamond" };
+            var dv = new[] { new Vector3(0, 1.4f, 0), new Vector3(1, 0, 0), new Vector3(0, 0, 1), new Vector3(-1, 0, 0), new Vector3(0, 0, -1), new Vector3(0, -1.4f, 0) };
+            var dt = new List<int>(); for (int i = 0; i < 4; i++) { int a = 1 + i, b = 1 + (i + 1) % 4; dt.AddRange(new[] { 0, b, a, 5, a, b }); }
+            diamond.vertices = dv; diamond.triangles = dt.ToArray(); diamond = Flat(diamond);
+            disc = new Mesh { name = "bw-disc" }; var v = new List<Vector3>(); var t = new List<int>(); const int N = 24;
+            v.Add(new Vector3(0, .45f, 0)); v.Add(new Vector3(0, -.25f, 0));
+            for (int i = 0; i < N; i++) { float a = i * Mathf.PI * 2 / N; v.Add(new Vector3(Mathf.Cos(a) * 1.2f, 0, Mathf.Sin(a) * 1.2f)); }
+            for (int i = 0; i < N; i++) { int a = 2 + i, b = 2 + (i + 1) % N; t.AddRange(new[] { 0, b, a, 1, a, b }); }
+            disc.SetVertices(v); disc.SetTriangles(t, 0); disc = Flat(disc);
+            beamMesh = new Mesh { name = "bw-beam" }; v.Clear(); t.Clear();
+            for (int i = 0; i <= 12; i++) { float a = i * Mathf.PI * 2 / 12; v.Add(new Vector3(Mathf.Cos(a) * .5f, 0, Mathf.Sin(a) * .5f)); v.Add(new Vector3(Mathf.Cos(a) * .5f, 1, Mathf.Sin(a) * .5f)); }
+            for (int i = 0; i < 12; i++) { int a = i * 2; t.AddRange(new[] { a, a + 1, a + 2, a + 1, a + 3, a + 2, a + 2, a + 1, a, a + 2, a + 3, a + 1 }); }
+            beamMesh.SetVertices(v); beamMesh.SetTriangles(t, 0); beamMesh.RecalculateBounds();
+        }
+        static Mesh Flat(Mesh m)
+        {
+            var v = m.vertices; var t = m.triangles; var nv = new Vector3[t.Length]; var nt = new int[t.Length];
+            for (int i = 0; i < t.Length; i++) { nv[i] = v[t[i]]; nt[i] = i; }
+            var r = new Mesh { name = m.name }; r.vertices = nv; r.triangles = nt; r.RecalculateNormals(); r.RecalculateBounds(); return r;
+        }
+
+        Item Make(ItemJson j)
+        {
+            Assets();
+            var it = new Item { j = j, isEvent = j.type == "event" };
+            it.root = new GameObject((it.isEvent ? "Event " : "Side quest ") + Short(j.id)) { layer = gameObject.layer };
+            it.root.transform.SetParent(transform, false);
+            var h = new GameObject("head") { layer = gameObject.layer }; h.transform.SetParent(it.root.transform, false);
+            h.AddComponent<MeshFilter>().sharedMesh = it.isEvent ? disc : diamond;
+            it.headR = h.AddComponent<MeshRenderer>(); it.headR.sharedMaterial = it.isEvent ? eventMat : questMat;
+            it.headR.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off; it.head = h.transform;
+            if (it.isEvent)
+            {
+                var b = new GameObject("beam") { layer = gameObject.layer }; b.transform.SetParent(it.root.transform, false);
+                b.AddComponent<MeshFilter>().sharedMesh = beamMesh; var br = b.AddComponent<MeshRenderer>(); br.sharedMaterial = beamMat;
+                br.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off; it.beam = b.transform;
+            }
+            return it;
+        }
+
+        // ---------------- placement ----------------
+        async void FindRoof(Item it)
+        {
+            it.roofTried = true; var j = it.j; var src = Streamer != null ? Streamer.Source : null; if (src == null) return;
+            try
+            {
+                double fx, fy; BwTile.LonLatToTile(j.lon, j.lat, 16, out fx, out fy); int x = (int)fx, y = (int)fy;
+                var got = await src.GetTile(16, x, y, cts.Token);
+                if (got.Data == null) { Log("MAP2 roof " + Short(j.id) + ": no street tile, on the ground"); return; }
+                var t = BwTile.Decode(got.Data); var sc = await src.GetSidecar(x, y, cts.Token);
+                if (sc == null) { Log("MAP2 roof " + Short(j.id) + ": no sidecar, on the ground"); return; }
+                t.ApplySidecar(sc);
+                Guid want; if (!Guid.TryParse(j.placeRef, out want)) { Log("MAP2 roof " + Short(j.id) + ": placeRef is not a GERS id"); return; }
+                foreach (var b in t.Buildings)
+                {
+                    if (b.Id != want || b.Rings.Count == 0) continue;
+                    it.roofY = b.Height; RoofPlaced++;   // building heights are above its ground; the marker adds the ground under it each frame
+                    Log("MAP2 roof " + Short(j.id) + ": on building " + (string.IsNullOrEmpty(b.Name) ? "(unnamed)" : b.Name) + ", roof " + it.roofY.ToString("F1") + " m above ground");
+                    return;
+                }
+                Log("MAP2 roof " + Short(j.id) + ": GERS id not in its street tile, on the ground");
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception e) { Log("MAP2 roof " + Short(j.id) + " failed: " + e.Message); }
+        }
+
+        void LateUpdate()
+        {
+            bool show = BwNationalHost.Away && Streamer != null;
+            var cam = Camera.main;
+            foreach (var it in items)
+            {
+                if (it.root.activeSelf != show) it.root.SetActive(show);
+                if (!show || cam == null) continue;
+                if (!string.IsNullOrEmpty(it.j.placeRef) && !it.roofTried) FindRoof(it);
+                double e, n; Streamer.LonLatToLocalEN(it.j.lon, it.j.lat, out e, out n);
+                float g; float ground = Streamer.TryGroundY(it.j.lon, it.j.lat, out g) ? g : (float.IsNaN(it.y) ? 0f : it.y);
+                float baseY = float.IsNaN(it.roofY) ? ground : ground + it.roofY;
+                it.local = new Vector3((float)e, baseY, (float)n);
+                // constant-ish screen size: ~5 m tall at street level, grows with distance, capped
+                var wp = transform.TransformPoint(it.local); float d = Vector3.Distance(cam.transform.position, wp);
+                it.sc = Mathf.Clamp(d * .018f, 2.2f, 400f);
+                float hover = it.sc * 2.2f + 3f, bob = Mathf.Sin(Time.time * 1.7f + it.j.id.GetHashCode() % 7) * .12f * it.sc;
+                it.root.transform.localPosition = it.local;
+                it.head.localPosition = new Vector3(0, hover + bob, 0); it.head.localScale = Vector3.one * it.sc;
+                if (!it.isEvent) it.head.localRotation = Quaternion.Euler(0, Time.time * 40f, 0);
+                if (it.beam != null) it.beam.localScale = new Vector3(it.sc * .25f, hover + bob, it.sc * .25f);
+                it.y = baseY;
+            }
+            if (show) TapCheck(cam);
+        }
+
+        // ---------------- tap -> (type, id) ----------------
+        Vector2 downAt; float downT = -1;
+        void TapCheck(Camera cam)
+        {
+            Vector2 p; bool up = false;
+            if (Input.touchCount == 1) { var t = Input.GetTouch(0); p = t.position; if (t.phase == TouchPhase.Began) { downAt = p; downT = Time.unscaledTime; } up = t.phase == TouchPhase.Ended; }
+            else { p = Input.mousePosition; if (Input.GetMouseButtonDown(0)) { downAt = p; downT = Time.unscaledTime; } up = Input.GetMouseButtonUp(0); }
+            if (!up || downT < 0 || (p - downAt).magnitude > 20f * Scale() || Time.unscaledTime - downT > .6f) return;
+            downT = -1; Item best = null; float bestD = 44f * Scale();
+            foreach (var it in items)
+            {
+                var sp = cam.WorldToScreenPoint(it.head.position); if (sp.z <= 0) continue;
+                float d = (new Vector2(sp.x, sp.y) - p).magnitude; if (d < bestD) { bestD = d; best = it; }
+            }
+            if (best == null) return;
+            Taps++; string kind = best.isEvent ? "event" : "quest";   // native routes "event" / "quest" (UnityMapScreen.route)
+            Log("MAP2 tap type=" + kind + " id=" + Short(best.j.id));
+            try { BW_UfoAction(kind, best.j.id); if (OnAction != null) OnAction(kind, best.j.id); } catch (Exception ex) { Log("MAP2 tap failed " + ex.Message); }
+        }
+        static float Scale() { return Mathf.Max(1f, Screen.dpi / 163f); }
+
+        // labels: the nearest few on screen, title + time for events, "Side quest" for quests
+        static GUIStyle ev, sq;
+        void OnGUI()
+        {
+            if (!BwNationalHost.Away || items.Count == 0) return; var cam = Camera.main; if (cam == null) return;
+            if (ev == null)
+            {
+                int fs = Mathf.RoundToInt(12 * Scale());
+                ev = new GUIStyle(GUI.skin.box) { fontSize = fs, alignment = TextAnchor.MiddleCenter }; ev.normal.textColor = new Color(.75f, .97f, 1f);
+                sq = new GUIStyle(ev); sq.normal.textColor = new Color(1f, .9f, .55f);
+            }
+            var vis = new List<KeyValuePair<float, Item>>();
+            foreach (var it in items) { var sp = cam.WorldToScreenPoint(it.head.position); if (sp.z > 0 && sp.x > 0 && sp.x < Screen.width && sp.y > 0 && sp.y < Screen.height) vis.Add(new KeyValuePair<float, Item>(sp.z, it)); }
+            vis.Sort((a, b) => a.Key.CompareTo(b.Key));
+            for (int i = 0; i < vis.Count && i < 8; i++)
+            {
+                var it = vis[i].Value; var sp = cam.WorldToScreenPoint(it.head.position + Vector3.up * it.sc * 1.6f);
+                string txt = it.j.title + "\n" + (it.isEvent ? (string.IsNullOrEmpty(it.j.subtitle) ? "Event" : it.j.subtitle) : "Side quest" + (string.IsNullOrEmpty(it.j.subtitle) ? "" : " · " + it.j.subtitle));
+                var st = it.isEvent ? ev : sq; var sz = st.CalcSize(new GUIContent(txt)); float w = Mathf.Min(sz.x + 16, 260 * Scale()), h = sz.y + 8;
+                GUI.Box(new Rect(sp.x - w / 2, Screen.height - sp.y - h, w, h), txt, st);
+            }
+        }
+
+        static void Log(string s) { LastLog = s; LakeshoreDevice.Trace(s); }
+    }
+}

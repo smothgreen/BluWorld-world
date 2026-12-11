@@ -346,12 +346,16 @@ namespace BluWorld.World
         {
             int i0 = m.Add(a, col), i1 = m.Add(b, col), i2 = m.Add(c, col), i3 = m.Add(d, col);
             m.Tri(BwMeshData.Roofs, i0, i2, i1); m.Tri(BwMeshData.Roofs, i0, i3, i2);
-            m.Tri(BwMeshData.Roofs, i0, i1, i2); m.Tri(BwMeshData.Roofs, i0, i2, i3);   // double-sided: generic roofs are thin
+            // double-sided: generic roofs are thin. M1 fix: the back side needs its own vertices, or RecalculateNormals averages the two
+            // opposite normals to zero and the roof renders black.
+            int j0 = m.Add(a, col), j1 = m.Add(b, col), j2 = m.Add(c, col), j3 = m.Add(d, col);
+            m.Tri(BwMeshData.Roofs, j0, j1, j2); m.Tri(BwMeshData.Roofs, j0, j2, j3);
         }
         static void TriF(BwMeshData m, V3 a, V3 b, V3 c, C4 col)
         {
             int i0 = m.Add(a, col), i1 = m.Add(b, col), i2 = m.Add(c, col);
-            m.Tri(BwMeshData.Roofs, i0, i1, i2); m.Tri(BwMeshData.Roofs, i0, i2, i1);
+            int j0 = m.Add(a, col), j1 = m.Add(b, col), j2 = m.Add(c, col);   // M1 fix: own vertices for the back side (see Quad)
+            m.Tri(BwMeshData.Roofs, i0, i1, i2); m.Tri(BwMeshData.Roofs, j0, j2, j1);
         }
         static float Area(float[] r)
         {
