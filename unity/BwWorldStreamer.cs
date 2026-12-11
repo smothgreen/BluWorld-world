@@ -57,6 +57,12 @@ namespace BluWorld.World
         [Header("Look")]
         public Material groundMat, wallMat, roofMat, roadMat, waterMat, treeMat;
         public bool drawTrees = true;
+        [Tooltip("Blender house kit (blender/house_kit.py -> house-kit.bwk, renamed house-kit.bytes). Empty = Resources/house-kit, else generic houses.")]
+        public TextAsset houseKit;
+        [Tooltip("Within this distance (m) of the camera, kit houses show modelled window depth, trim, columns and rails; beyond it flat quads. Rooflines and porches never change.")]
+        public float detailRadius = 160f;
+        [Tooltip("Tree LOD bands (m): full canopy, then a lighter canopy, then a single rounded mass. Silhouettes keep their size.")]
+        public float treeNear = 70f, treeMid = 220f;
         [Tooltip("Street tiles cast shadows. Off saves a shadow pass on phones (M2 heat).")]
         public bool streetShadows = true;
         [Tooltip("styles/building-styles.json: rules that decide how categories of generic buildings look. Empty = built-in look.")]
@@ -89,7 +95,8 @@ namespace BluWorld.World
         public float HeightAboveGround { get; private set; }
         public BwTileSource Source { get { return source; } }
 
-        class Entry { public int z, x, y; public GameObject go; public bool pending, empty; public BwTile ground; public Matrix4x4[][] trees; public List<V3> treePos; public List<float> treeScale; }
+        class Entry { public int z, x, y; public GameObject go; public bool pending, empty; public BwTile ground; public Matrix4x4[][] trees; public List<V3> treePos; public List<float> treeScale; public List<byte> treeKind; public List<Chunk> detail; }
+        class Chunk { public GameObject near, far; public Vector3 centre; }
         class Built { public long key; public int z, x, y, gen; public BwMeshData mesh; public BwTile ground; public string error; public bool retry, empty; }
 
         static long Key(int z, int x, int y) { return ((long)z << 56) | ((long)x << 28) | (long)y; }
@@ -109,6 +116,12 @@ namespace BluWorld.World
             if (waterMat == null) { waterMat = new Material(sh); waterMat.SetFloat("_Gloss", 0.8f); }
             if (treeMat == null) { treeMat = new Material(sh); treeMat.enableInstancing = true; }
             treeMesh = BuildTreeMesh();
+            try
+            {
+                var kitAsset = houseKit != null ? houseKit : Resources.Load<TextAsset>("house-kit");
+                if (kitAsset != null) { BwKit.Load(kitAsset.bytes); BuildKitTrees(); }
+            }
+            catch (Exception ex) { Debug.LogError("[BwWorld] house kit: " + ex.Message); }
             source = MakeSource();
         }
 
@@ -172,7 +185,9 @@ namespace BluWorld.World
                 if (b.error != null) { e.empty = true; Debug.LogWarning("[BwWorld] tile " + b.z + "/" + b.x + "/" + b.y + ": " + b.error); continue; }
                 e.ground = b.ground;
                 if (b.empty || b.mesh == null) { e.empty = true; continue; }   // nothing baked there (ocean, outside the US)
-                e.go = Commit(b); e.treePos = b.mesh.TreePos; e.treeScale = b.mesh.TreeScale; e.trees = TreeBatches(e.treePos, e.treeScale); commits++;
+                e.go = Commit(b); e.treePos = b.mesh.TreePos; e.treeScale = b.mesh.TreeScale; e.treeKind = b.mesh.TreeKind; commits++;
+                if (kitTrees == null) e.trees = TreeBatches(e.treePos, e.treeScale);
+                if (b.mesh.Near != null) e.detail = CommitDetail(b, e.go);
             }
             if (commits > 0) LastCommitMs = (float)sw.Elapsed.TotalMilliseconds;
 
@@ -188,9 +203,25 @@ namespace BluWorld.World
                 if (e.z == 16) s++; else if (e.z == 12) o++; else r++;
             }
             LoadedStreet = s; LoadedOverview = o; LoadedRegional = r;
-            if (drawTrees && street)
+            // kit detail: modelled windows near the camera, flat ones beyond (per ~110 m chunk, so the swap happens off-screen-small)
+            var cam = Camera.main != null ? transform.InverseTransformPoint(Camera.main.transform.position) : TargetLocal;
+            if (street)
                 foreach (var e in live.Values)
+                {
+                    if (e.z != 16 || e.detail == null) continue;
+                    foreach (var ch in e.detail)
+                    {
+                        float dx = ch.centre.x - cam.x, dz = ch.centre.z - cam.z, dy = cam.y - ch.centre.y; bool near = dx * dx + dz * dz + dy * dy < detailRadius * detailRadius;
+                        if (ch.near != null && ch.near.activeSelf != near) ch.near.SetActive(near);
+                        if (ch.far != null && ch.far.activeSelf == near) ch.far.SetActive(!near);
+                    }
+                }
+            if (drawTrees && street)
+            {
+                if (kitTrees != null) DrawKitTrees(cam, now);
+                else foreach (var e in live.Values)
                     if (e.z == 16 && e.trees != null) foreach (var batch in e.trees) Graphics.DrawMeshInstanced(treeMesh, 0, treeMat, batch, batch.Length, null, ShadowCastingMode.Off, false, gameObject.layer);
+            }
         }
 
         void Want(int z, double lon, double lat, int r, List<KeyValuePair<long, double>> want, HashSet<long> set, int rank)
@@ -299,7 +330,112 @@ namespace BluWorld.World
             return go;
         }
 
-        static void DestroyMeshes(GameObject go) { var mf = go.GetComponent<MeshFilter>(); if (mf != null && mf.sharedMesh != null) Destroy(mf.sharedMesh); }
+        static void DestroyMeshes(GameObject go)
+        {
+            var mf = go.GetComponent<MeshFilter>(); if (mf != null && mf.sharedMesh != null) Destroy(mf.sharedMesh);
+            foreach (Transform ch in go.transform) { var cf = ch.GetComponent<MeshFilter>(); if (cf != null && cf.sharedMesh != null) Destroy(cf.sharedMesh); }
+        }
+
+        // ---------------- kit detail chunks ----------------
+        // Split the Near/Far detail meshes into 4x4 chunks per street tile (about 110 m) so each swaps on its own distance.
+        List<Chunk> CommitDetail(Built b, GameObject parent)
+        {
+            var m = b.mesh; const int G = 4; var chunks = new List<Chunk>();
+            float minX = float.MaxValue, maxX = float.MinValue, minZ = float.MaxValue, maxZ = float.MinValue;
+            foreach (var q in m.V) { minX = Math.Min(minX, q.x); maxX = Math.Max(maxX, q.x); minZ = Math.Min(minZ, q.z); maxZ = Math.Max(maxZ, q.z); }
+            float cw = Math.Max(1f, (maxX - minX) / G), cd = Math.Max(1f, (maxZ - minZ) / G);
+            var nearParts = Split(m.Near, minX, minZ, cw, cd, G); var farParts = Split(m.Far, minX, minZ, cw, cd, G);
+            float drop = -levelDrop[0];
+            for (int i = 0; i < G * G; i++)
+            {
+                if (nearParts[i] == null && farParts[i] == null) continue;
+                var ch = new Chunk { centre = new Vector3(minX + cw * (i % G + 0.5f), 0, minZ + cd * (i / G + 0.5f)) };
+                if (nearParts[i] != null) { ch.near = MakeGo(parent, nearParts[i], "near" + i, drop, true); ch.centre.y = nearParts[i].V[0].y; ch.near.SetActive(false); }
+                if (farParts[i] != null) { ch.far = MakeGo(parent, farParts[i], "far" + i, drop, false); if (ch.near == null) ch.centre.y = farParts[i].V[0].y; }
+                chunks.Add(ch);
+            }
+            return chunks;
+        }
+        static BwMeshData[] Split(BwMeshData d, float minX, float minZ, float cw, float cd, int G)
+        {
+            var parts = new BwMeshData[G * G]; var maps = new Dictionary<int, int>[G * G]; if (d == null) return parts;
+            for (int s = 0; s < BwMeshData.SubCount; s++)
+            {
+                var T = d.T[s];
+                for (int i = 0; i < T.Count; i += 3)
+                {
+                    var a = d.V[T[i]]; int cx = Math.Max(0, Math.Min(G - 1, (int)((a.x - minX) / cw))), cz = Math.Max(0, Math.Min(G - 1, (int)((a.z - minZ) / cd))); int k = cz * G + cx;
+                    if (parts[k] == null) { parts[k] = new BwMeshData(); maps[k] = new Dictionary<int, int>(); }
+                    var p = parts[k]; var mp = maps[k];
+                    for (int j = 0; j < 3; j++) { int vi = T[i + j], ni; if (!mp.TryGetValue(vi, out ni)) { ni = p.Add(d.V[vi], d.C[vi]); mp[vi] = ni; } p.T[s].Add(ni); }
+                }
+            }
+            return parts;
+        }
+        GameObject MakeGo(GameObject parent, BwMeshData m, string name, float drop, bool shadows)
+        {
+            var mesh = new Mesh { indexFormat = IndexFormat.UInt32, name = name };
+            var v = new Vector3[m.V.Count]; var c = new Color32[m.C.Count];
+            for (int i = 0; i < v.Length; i++) { v[i] = new Vector3(m.V[i].x, m.V[i].y + drop, m.V[i].z); c[i] = new Color32(m.C[i].r, m.C[i].g, m.C[i].b, 255); }
+            mesh.vertices = v; mesh.colors32 = c; var all = new[] { groundMat, wallMat, roofMat, roadMat, waterMat }; var mats = new List<Material>(); int sub = 0;
+            for (int s = 0; s < BwMeshData.SubCount; s++) if (m.T[s].Count > 0) sub++;
+            mesh.subMeshCount = sub; sub = 0;
+            for (int s = 0; s < BwMeshData.SubCount; s++) { if (m.T[s].Count == 0) continue; mesh.SetTriangles(m.T[s], sub++, false); mats.Add(all[s]); }
+            mesh.RecalculateBounds(); mesh.RecalculateNormals();
+            var go = new GameObject(name) { layer = gameObject.layer }; go.transform.SetParent(parent.transform, false);
+            go.AddComponent<MeshFilter>().sharedMesh = mesh; var mr = go.AddComponent<MeshRenderer>(); mr.sharedMaterials = mats.ToArray();
+            mr.shadowCastingMode = shadows && streetShadows ? ShadowCastingMode.On : ShadowCastingMode.Off;
+            return go;
+        }
+
+        // ---------------- kit trees: 3 colours x 3 LODs, instanced, re-bucketed a few times a second ----------------
+        Mesh[,] kitTrees; float nextTreeSort; readonly List<Matrix4x4>[,] treeLists = new List<Matrix4x4>[4, 3];
+        static readonly string[,] TreeNames = { { "tree_green", "tree_mid_green", "tree_far_green" }, { "tree_red", "tree_mid_red", "tree_far_red" }, { "tree_gold", "tree_mid_gold", "tree_far_gold" }, { "tree_green2", "tree_mid_green", "tree_far_green" } };
+        void BuildKitTrees()
+        {
+            var meshes = new Mesh[4, 3];
+            for (int k = 0; k < 4; k++)
+                for (int l = 0; l < 3; l++)
+                {
+                    var p = BwKit.Get(TreeNames[k, l]); if (p == null) return;
+                    var v = new List<Vector3>(); var c = new List<Color32>(); var t = new List<int>(p.T);
+                    for (int i = 0; i < p.S.Length; i++) { v.Add(new Vector3(p.P[3 * i], p.P[3 * i + 2], p.P[3 * i + 1])); c.Add(new Color32(p.C[3 * i], p.C[3 * i + 1], p.C[3 * i + 2], 255)); }   // Blender z-up -> Unity y-up
+                    var m = new Mesh { name = TreeNames[k, l] }; m.SetVertices(v); m.SetColors(c); m.SetTriangles(t, 0); m.RecalculateNormals(); m.RecalculateBounds(); meshes[k, l] = m;
+                }
+            kitTrees = meshes;
+            for (int k = 0; k < 4; k++) for (int l = 0; l < 3; l++) treeLists[k, l] = new List<Matrix4x4>();
+        }
+        void DrawKitTrees(Vector3 cam, float now)
+        {
+            if (now >= nextTreeSort)
+            {
+                nextTreeSort = now + 0.25f; var l2w = transform.localToWorldMatrix;
+                for (int k = 0; k < 4; k++) for (int l = 0; l < 3; l++) treeLists[k, l].Clear();
+                float n2 = treeNear * treeNear, m2 = treeMid * treeMid;
+                foreach (var e in live.Values)
+                {
+                    if (e.z != 16 || e.go == null || e.treePos == null) continue;
+                    for (int i = 0; i < e.treePos.Count; i++)
+                    {
+                        var p = e.treePos[i]; float dx = p.x - cam.x, dz = p.z - cam.z, dy = p.y - cam.y, d2 = dx * dx + dz * dz + dy * dy;
+                        int band = d2 < n2 ? 0 : d2 < m2 ? 1 : 2; int kind = e.treeKind != null && i < e.treeKind.Count ? e.treeKind[i] : 0; if (kind == 0 && (i & 1) == 1) kind = 3;
+                        float s = e.treeScale[i];
+                        treeLists[kind, band].Add(l2w * Matrix4x4.TRS(new Vector3(p.x, p.y, p.z), Quaternion.Euler(0, i * 137.5f % 360, 0), new Vector3(s, s, s)));
+                    }
+                }
+            }
+            var buf = new Matrix4x4[1023];
+            for (int k = 0; k < 4; k++)
+                for (int l = 0; l < 3; l++)
+                {
+                    var list = treeLists[k, l];
+                    for (int i = 0; i < list.Count; i += 1023)
+                    {
+                        int n = Math.Min(1023, list.Count - i); list.CopyTo(i, buf, 0, n);
+                        Graphics.DrawMeshInstanced(kitTrees[k, l], 0, treeMat, buf, n, null, l == 0 && streetShadows ? ShadowCastingMode.On : ShadowCastingMode.Off, true, gameObject.layer);
+                    }
+                }
+        }
 
         // ---------------- location API (for the native bridge: GPS, event and quest placement) ----------------
 
@@ -362,7 +498,7 @@ namespace BluWorld.World
                 if (e.treePos != null)
                 {
                     for (int i = 0; i < e.treePos.Count; i++) { var q = map(new Vector3(e.treePos[i].x, e.treePos[i].y, e.treePos[i].z)); e.treePos[i] = new V3(q.x, q.y, q.z); }
-                    e.trees = TreeBatches(e.treePos, e.treeScale);
+                    if (kitTrees == null) e.trees = TreeBatches(e.treePos, e.treeScale);
                 }
             }
             TargetLocal = map(TargetLocal);

@@ -57,8 +57,13 @@ def main():
     V, C, T, TR = load(binp); os.remove(binp)
     near = np.hypot(V[:, 0], V[:, 2]) < 40
     g = float(np.percentile(V[near, 1], 10)) if near.any() else 0.0
-    tv, tc, tt = tree_mesh(TR); T = np.concatenate([T, tt + len(V)]); V = np.concatenate([V, tv]); C = np.concatenate([C, tc])
+    if os.environ.get('BW_KIT'):
+        import kit as K; tv, tc, tt = K.trees(K.load(os.environ['BW_KIT']), TR)
+    else:
+        tv, tc, tt = tree_mesh(TR)
+    T = np.concatenate([T, tt + len(V)]); V = np.concatenate([V, tv]); C = np.concatenate([C, tc])
     a = math.radians(hd); eye = [-math.sin(a) * dist, g + ch, -math.cos(a) * dist]; look = [0, g + min(ch * 0.25, 12), 0]
+    if os.environ.get('BW_LOOK_H'): look[1] = g + float(os.environ['BW_LOOK_H'])
     os.environ.setdefault('FOG0', str(dist * 2)); os.environ.setdefault('FOG1', str(radius * 6))
     render(V, C, T, eye, look, W, H, fov, out)
 

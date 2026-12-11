@@ -17,6 +17,10 @@ namespace BluWorld.World
         public readonly List<int>[] T = new List<int>[SubCount];
         public readonly List<V3> TreePos = new List<V3>();
         public readonly List<float> TreeScale = new List<float>();
+        public readonly List<byte> TreeKind = new List<byte>();   // 0 green, 1 red, 2 gold (kit trees); parallel to TreePos
+        // Street tiles with kit houses: Near = LOD0 detail (window depth, trim, columns), Far = flat window/door quads.
+        // The shell (this mesh) keeps every roofline and silhouette, so swapping Near/Far by distance never pops a roof.
+        public BwMeshData Near, Far;
         public BwMeshData() { for (int i = 0; i < SubCount; i++) T[i] = new List<int>(); }
         public int Add(V3 p, C4 c) { V.Add(p); C.Add(c); return V.Count - 1; }
         public void Tri(int sub, int a, int b, int c) { T[sub].Add(a); T[sub].Add(b); T[sub].Add(c); }
@@ -30,6 +34,11 @@ namespace BluWorld.World
             new C4(196,190,160), new C4(54,104,170), new C4(58,98,52), new C4(118,128,74), new C4(132,166,82), new C4(188,176,108),
             new C4(88,128,100), new C4(176,162,132), new C4(158,152,142), new C4(124,160,78), new C4(104,156,70), new C4(150,146,140),
             new C4(222,204,150), new C4(110,170,80), new C4(126,170,86), new C4(170,154,112) };
+        // Kit look (house kit loaded): residential ground reads as mown lawn, parks a deeper green, paving warm grey.
+        public static readonly C4[] KitLand = {
+            new C4(112,148,70), new C4(54,104,170), new C4(62,104,54), new C4(108,138,72), new C4(122,160,76), new C4(178,168,110),
+            new C4(88,128,100), new C4(170,158,130), new C4(150,146,138), new C4(116,156,72), new C4(102,152,68), new C4(160,154,146),
+            new C4(222,204,150), new C4(110,166,78), new C4(120,164,80), new C4(166,152,112) };
         static readonly C4[] Brick = { new C4(158,82,62), new C4(142,72,56), new C4(176,104,78), new C4(128,66,52) };
         static readonly C4[] Stone = { new C4(206,186,150), new C4(190,172,140), new C4(214,200,172), new C4(176,164,146) };
         static readonly C4[] Siding = { new C4(232,226,214), new C4(196,206,214), new C4(214,200,170), new C4(176,190,170), new C4(222,214,196), new C4(160,170,184) };
@@ -55,19 +64,27 @@ namespace BluWorld.World
             Terrain(t, x, m, 1);
             foreach (var w in t.Water) WaterPoly(t, x, m, w);
             foreach (var wl in t.WaterLines) Ribbon(t, x, m, wl.Pts, Math.Max(wl.Width, 2f), 0.05f, new C4(54, 104, 170), BwMeshData.Water, false);
-            var order = new List<BwRoad>(t.Roads); order.Sort((a, b) => b.Code.CompareTo(a.Code));   // paths first, motorways on top
-            foreach (var r in order)
+            bool kit = BwKit.Loaded && buildings;
+            if (kit) { m.Near = new BwMeshData(); m.Far = new BwMeshData(); BwStreetKit.Roads(t, x, m); }
+            else
             {
-                float lift = 0.06f + (r.Code <= 5 ? 0.03f : 0f);
-                C4 c = r.Code <= 9 ? new C4(92, 96, 104) : r.Code == 20 ? new C4(110, 96, 86) : new C4(204, 196, 182);
-                Ribbon(t, x, m, r.Pts, r.Width, lift, c, BwMeshData.Roads, r.Bridge);
+                var order = new List<BwRoad>(t.Roads); order.Sort((a, b) => b.Code.CompareTo(a.Code));   // paths first, motorways on top
+                foreach (var r in order)
+                {
+                    float lift = 0.06f + (r.Code <= 5 ? 0.03f : 0f);
+                    C4 c = r.Code <= 9 ? new C4(92, 96, 104) : r.Code == 20 ? new C4(110, 96, 86) : new C4(204, 196, 182);
+                    Ribbon(t, x, m, r.Pts, r.Width, lift, c, BwMeshData.Roads, r.Bridge);
+                }
             }
             if (buildings) foreach (var b in t.Buildings) Building(t, x, m, b);
             foreach (var tr in t.Trees)
             {
                 float s = 0.75f + tr.Size / 255f * 0.6f;
                 m.TreePos.Add(x.P(tr.E, tr.N, t.GroundAt(tr.E, tr.N))); m.TreeScale.Add(s);
+                uint hh = (uint)(tr.E * 73.0f) * 2654435761u ^ (uint)(tr.N * 37.0f) * 40503u; uint k = (hh >> 12) % 10;
+                m.TreeKind.Add((byte)(k < 2 ? 1 : k < 4 ? 2 : 0));   // woods and yards: mostly green, some red and gold
             }
+            if (kit) BwStreetKit.StreetTrees(t, x, m);
             return m;
         }
 
@@ -79,7 +96,7 @@ namespace BluWorld.World
                 for (int c = 0; c < n; c++)
                 {
                     float e = (c / (float)(n - 1) - 0.5f) * t.WidthM, nn = (0.5f - r / (float)(n - 1)) * t.HeightM;
-                    m.Add(x.P(e, nn, t.Height[r * stride * N + c * stride]), LandColors[Math.Min(t.LandCoverAt(e, nn), (byte)(LandColors.Length - 1))]);
+                    m.Add(x.P(e, nn, t.Height[r * stride * N + c * stride]), (BwKit.Loaded ? KitLand : LandColors)[Math.Min(t.LandCoverAt(e, nn), (byte)(LandColors.Length - 1))]);
                 }
             for (int r = 0; r < n - 1; r++)
                 for (int c = 0; c < n - 1; c++)
@@ -128,6 +145,7 @@ namespace BluWorld.World
         }
 
         // ---------------- roads and rivers ----------------
+        public static void RibbonPublic(BwTile t, Xf x, BwMeshData m, float[] p, float width, float lift, C4 col, int sub, bool bridge) { Ribbon(t, x, m, p, width, lift, col, sub, bridge); }
         static void Ribbon(BwTile t, Xf x, BwMeshData m, float[] p, float width, float lift, C4 col, int sub, bool bridge, float step = 8f)
         {
             int n = p.Length / 2; if (n < 2) return;
@@ -181,9 +199,10 @@ namespace BluWorld.World
                 var st = set.Resolve(b, Math.Abs(Area(b.Rings[0])), t.Lon0, t.Lat0);
                 if (st != null) { StyledBuilding(t, x, m, b, st); return; }
             }
+            float area = Math.Abs(Area(b.Rings[0]));
+            if (m.Near != null && BwHouseKit.Applies(b, area)) { BwHouseKit.House(t, x, m, b, area); return; }
             float g = t.HMin + b.Base; float top = g + Math.Max(b.Height, 2.5f); float bottom = g + b.MinHeight - (b.MinHeight > 0 ? 0 : 0.5f);
             var wall = WallColor(b);
-            float area = Math.Abs(Area(b.Rings[0]));
             List<float[]> rects = null; bool hipped = false; float roofH = 0;
             if (b.Rings.Count == 1 && WantsPitch(b, area, out hipped)) rects = RoofRects(b.Rings[0], area);
             if (rects != null)
@@ -221,6 +240,13 @@ namespace BluWorld.World
                 PitchedRoof(m, x, q, eave, rh, roofCol, wall, hipped || q[4] < q[5] * 1.15f);
             }
         }
+
+        /// <summary>Kit-house roof over an oriented box: ridge along (rx, ry), halfAlong/halfAcross, deep eaves and fascia.</summary>
+        public static void HouseRoof(BwMeshData m, Xf x, float cx, float cy, float rx, float ry, float halfAlong, float halfAcross, float eave, float roofH, C4 roof, C4 wall, bool hipped, bool fascia)
+        {
+            PitchedRoof(m, x, new[] { cx, cy, rx, ry, halfAlong, halfAcross }, eave, roofH, roof, wall, hipped || halfAlong < halfAcross * 1.1f, fascia);
+        }
+        public static void FlatRing(BwMeshData m, Xf x, float[] ring, float h, C4 col, int sub) { Flat(m, x, new List<float[]> { ring }, h, col, sub); }
 
         static readonly C4[] Glass = { new C4(46,54,66), new C4(58,64,74), new C4(40,48,58), new C4(66,72,80) };
         // Windows on pitched-roof buildings: one row per ~2.9 m storey, evenly spaced on walls long enough, as thin quads just
@@ -413,7 +439,7 @@ namespace BluWorld.World
             cx = (float)(sx / (3 * a)); cy = (float)(sy / (3 * a));
         }
 
-        static void PitchedRoof(BwMeshData m, Xf x, float[] R, float eave, float roofH, C4 col, C4 wall, bool hipped)
+        static void PitchedRoof(BwMeshData m, Xf x, float[] R, float eave, float roofH, C4 col, C4 wall, bool hipped, bool fascia = false)
         {
             float cx = R[0], cy = R[1], ux = R[2], uy = R[3], hl = R[4], hs = R[5]; float vx = -uy, vy = ux; float o = 0.4f;   // eave overhang
             float inset = hipped ? Math.Min(hs, hl * 0.9f) : 0f;
@@ -423,6 +449,14 @@ namespace BluWorld.World
             var r0 = C(-hl + inset - (hipped ? 0 : oe), 0, top); var r1 = C(hl - inset + (hipped ? 0 : oe), 0, top);
             var cS = Shade(col, 1.08f); var cN = Shade(col, 0.86f);
             Quad(m, a, b, r1, r0, cS); Quad(m, c, d, r0, r1, cN);
+            if (fascia)
+            {   // fascia boards under the eave edges (white trim) read as deep eaves from the street and from above
+                var fc = new C4(240, 236, 226); float fz = 0.2f;
+                var a2 = C(-hl - oe, -hs - o, lo - fz); var b2 = C(hl + oe, -hs - o, lo - fz); var c2 = C(hl + oe, hs + o, lo - fz); var d2 = C(-hl - oe, hs + o, lo - fz);
+                Quad(m, a2, b2, b, a, fc); Quad(m, c2, d2, d, c, Shade(fc, 0.9f));
+                if (hipped) { Quad(m, b2, c2, c, b, Shade(fc, 0.95f)); Quad(m, d2, a2, a, d, Shade(fc, 0.95f)); }
+                var so = Shade(fc, 0.72f); Quad(m, a2, b2, c2, d2, so);   // soffit
+            }
             if (hipped) { TriF(m, b, c, r1, Shade(col, 0.97f)); TriF(m, d, a, r0, Shade(col, 0.95f)); }
             else
             {   // gable ends in wall colour

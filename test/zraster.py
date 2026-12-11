@@ -53,9 +53,10 @@ def _raster_ortho(sx, sy, sz, T, W, H, zbuf):
                 z = w0 * sz[i0] + w1 * sz[i1] + w2 * sz[i2]
                 if z < zbuf[py, px]: zbuf[py, px] = z
 
-SUN = np.array([-0.5, 0.62, -0.6]); SUN /= np.linalg.norm(SUN)   # low afternoon sun from the south-west: long shadows
+SUN = np.array([-0.62, 0.46, -0.5]); SUN /= np.linalg.norm(SUN)   # golden hour (~27 deg) from the south-west: long shadows
+SUNC = np.array([1.0, 0.86, 0.68]); AMB_SKY = np.array([0.56, 0.64, 0.82]); AMB_GND = np.array([0.42, 0.38, 0.36])   # warm key, cool fill
 
-def render(V, C, T, eye, look, W=1600, H=1000, fov=55.0, png='out.png', ss=2, shadow=True, sky=((126, 168, 216), (214, 226, 236))):
+def render(V, C, T, eye, look, W=1600, H=1000, fov=55.0, png='out.png', ss=2, shadow=True, sky=((92, 131, 201), (226, 196, 196))):
     V = V.astype(np.float64); T = T.astype(np.int64)
     eye = np.array(eye, float); look = np.array(look, float)
     f = look - eye; f /= np.linalg.norm(f); r = np.cross(f, [0, 1, 0]); r /= np.linalg.norm(r); u = np.cross(r, f)
@@ -67,7 +68,7 @@ def render(V, C, T, eye, look, W=1600, H=1000, fov=55.0, png='out.png', ss=2, sh
     _raster(sx, sy, z, T, Ws, Hs, zbuf, ibuf)
     a, b, c = V[T[:, 0]], V[T[:, 1]], V[T[:, 2]]; n = np.cross(b - a, c - a); nl = np.linalg.norm(n, axis=1); nl[nl == 0] = 1; n /= nl[:, None]
     n *= np.where(np.einsum('ij,ij->i', n, eye - (a + b + c) / 3) < 0, -1.0, 1.0)[:, None]   # double-sided: face the camera
-    lam = np.clip(n @ SUN, 0, 1); amb = 0.48 + 0.12 * n[:, 1]
+    lam = np.clip(n @ SUN, 0, 1); up = (n[:, 1] + 1) / 2
     base = C[T].astype(np.float64).mean(1)
     hit = ibuf >= 0; ti = ibuf[hit]
     # per-pixel world position from depth
@@ -88,10 +89,11 @@ def render(V, C, T, eye, look, W=1600, H=1000, fov=55.0, png='out.png', ss=2, sh
         bias = 0.35 + 1.5 / k
         sd = np.minimum.reduce([smap[py, px], smap[np.clip(py + 1, 0, S - 1), px], smap[py, np.clip(px + 1, 0, S - 1)]])
         lit = np.where(wz > sd + bias, 0.0, 1.0)
-    shade = amb[ti] + 0.62 * lam[ti] * lit
-    col = base[ti] * shade[:, None]
+    amb = AMB_SKY[None, :] * up[ti, None] + AMB_GND[None, :] * (1 - up[ti, None])
+    shade = amb * 0.78 + (0.78 * lam[ti] * lit)[:, None] * SUNC[None, :]
+    col = base[ti] * shade
     f0 = float(os.environ.get('FOG0', 600)); f1 = float(os.environ.get('FOG1', 3500)); fog = np.clip((dz - f0) / f1, 0, 0.8)[:, None]
-    col = col * (1 - fog) + np.array([196, 212, 228]) * fog
+    col = col * (1 - fog) + np.array([214, 200, 206]) * fog
     img = np.zeros((Hs, Ws, 3)); t = (np.arange(Hs) / Hs)[:, None]
     img[:] = (np.array(sky[0]) * (1 - t) + np.array(sky[1]) * t)[:, None, :]
     img[hit] = col
