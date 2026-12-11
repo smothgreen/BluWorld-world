@@ -3,7 +3,7 @@ tiles with the Unity mesh kit (MeshDump.exe) and render a camera. NOT a Unity ca
 python3 -I spot.py <out.png> <lon> <lat> <heading_deg> <dist_m> <cam_height_m> [radius_m=350] [W H fov]
 Camera stands dist_m behind the point along heading (0 = looking north), cam_height_m above the ground, looking at the point.
 BW_STYLES=styles/building-styles.json applies style rules. Cache: /home/user/spotcache."""
-import math, os, struct, subprocess, sys, urllib.request
+import math, os, struct, subprocess, sys, urllib.error, urllib.request
 import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 from render3d import load, tree_mesh
@@ -15,15 +15,18 @@ CACHE = os.environ.get('BW_SPOTCACHE', '/home/user/spotcache')
 def tile(lon, lat, z):
     n = 2 ** z; return int((lon + 180) / 360 * n), int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * n)
 
-def bundle(X, Y):
-    p = os.path.join(CACHE, f'12_{X}_{Y}.bwb')
+def bundle(X, Y, ext='bwb'):
+    """Entries of one z12 bundle (.bwb tiles or .bwib id sidecars). Only successful downloads and 404s (no coverage) are
+    cached; other failures raise, so a transient error never hides a bundle."""
+    p = os.path.join(CACHE, f'12_{X}_{Y}.{ext}')
     if not os.path.exists(p):
         os.makedirs(CACHE, exist_ok=True)
         try:
-            b = urllib.request.urlopen(urllib.request.Request(f'{HOST}/12/{X}/{Y}.bwb', headers={'User-Agent': 'bluworld-spot/1.0'}), timeout=60).read()
-        except Exception:
+            b = urllib.request.urlopen(urllib.request.Request(f'{HOST}/12/{X}/{Y}.{ext}', headers={'User-Agent': 'bluworld-spot/1.0'}), timeout=60).read()
+        except urllib.error.HTTPError as e:
+            if e.code != 404: raise
             b = b''
-        open(p, 'wb').write(b)
+        open(p + '.part', 'wb').write(b); os.replace(p + '.part', p)
     b = open(p, 'rb').read()
     if len(b) < 6: return []
     n = struct.unpack('<H', b[4:6])[0]; out = []

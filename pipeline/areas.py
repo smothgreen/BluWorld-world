@@ -22,7 +22,7 @@ def areas():
 def landmark_tiers():
     out = {}
     for p in glob.glob(os.path.join(ROOT, 'registry', 'landmarks', '*.json')):
-        d = json.load(open(p)); out[d['id'].lower()] = (d['tier'], d['name'], d.get('status'))
+        d = json.load(open(p)); out[d['id'].lower().replace('-', '')] = (d['tier'], d['name'], d.get('status'))
     return out
 
 def mlon(lat): return 111320.0 * math.cos(math.radians(lat))
@@ -55,17 +55,19 @@ def shapes():
 def buildings(bbox):
     """(lon, lat, tier, id, ring_lonlat) for every building in bbox, from the live tile host."""
     from spot import tile, bundle
-    from decode import decode
+    from decode import decode, decode_sidecar
     lmk = landmark_tiers(); out = []
     x0, y1 = tile(bbox[0], bbox[1], 12); x1, y0 = tile(bbox[2], bbox[3], 12)
     for X in range(x0, x1 + 1):
         for Y in range(y0, y1 + 1):
+            side = {(dx, dy): data for k, dx, dy, data in bundle(X, Y, 'bwib') if k == 3}
             for k, dx, dy, data in bundle(X, Y):
                 if k != 1: continue
                 t = decode(data, trees=False); lon0, lat0 = t['lon0'], t['lat0']; kx = mlon(lat0)
+                if (dx, dy) in side: decode_sidecar(side[(dx, dy)], t)   # GERS ids live in the sidecar, not the tile
                 for b in t['buildings']:
                     r = b['rings'][0]; lon = lon0 + r[:, 0] / kx; lat = lat0 + r[:, 1] / 111320.0
-                    bid = str(b['id']).lower(); tier = max(int(b['tier']), lmk.get(bid, (0,))[0])
+                    bid = str(b['id']).lower().replace('-', ''); tier = max(int(b['tier']), lmk.get(bid, (0,))[0])
                     out.append((float(lon.mean()), float(lat.mean()), tier, bid, np.stack([lon, lat], 1)))
     return out
 
