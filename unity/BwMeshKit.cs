@@ -11,7 +11,7 @@ namespace BluWorld.World
     // One mesh, vertex-coloured, several submeshes (0 ground, 1 walls, 2 roofs, 3 roads, 4 water).
     public sealed class BwMeshData
     {
-        public const int Ground = 0, Walls = 1, Roofs = 2, Roads = 3, Water = 4, SubCount = 5;
+        public const int Ground = 0, Walls = 1, Roofs = 2, Roads = 3, Water = 4, Mass = 5, SubCount = 6;   // Mass = z12 overview building masses (hidden under loaded street tiles)
         public readonly List<V3> V = new List<V3>();
         public readonly List<C4> C = new List<C4>();
         public readonly List<int>[] T = new List<int>[SubCount];
@@ -547,10 +547,10 @@ namespace BluWorld.World
                 int j = (i + 1) % 4; var cc = Shade(c, i == 0 ? 1.05f : i == 2 ? 0.85f : 0.95f);
                 int v0 = m.Add(x.P(ring[2 * i], ring[2 * i + 1], y0), cc), v1 = m.Add(x.P(ring[2 * j], ring[2 * j + 1], y0), cc);
                 int v2 = m.Add(x.P(ring[2 * j], ring[2 * j + 1], y1), cc), v3 = m.Add(x.P(ring[2 * i], ring[2 * i + 1], y1), cc);
-                m.Tri(BwMeshData.Walls, v0, v2, v1); m.Tri(BwMeshData.Walls, v0, v3, v2);
+                m.Tri(BwMeshData.Mass, v0, v2, v1); m.Tri(BwMeshData.Mass, v0, v3, v2);
             }
             int a = m.Add(x.P(e0, n0, y1), Shade(c, 1.1f)), bb = m.Add(x.P(e1, n0, y1), Shade(c, 1.1f)), cc2 = m.Add(x.P(e1, n1, y1), Shade(c, 1.1f)), d = m.Add(x.P(e0, n1, y1), Shade(c, 1.1f));
-            m.Tri(BwMeshData.Roofs, a, d, cc2); m.Tri(BwMeshData.Roofs, a, cc2, bb);
+            m.Tri(BwMeshData.Mass, a, d, cc2); m.Tri(BwMeshData.Mass, a, cc2, bb);
         }
     }
 }

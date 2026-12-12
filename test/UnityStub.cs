@@ -8,7 +8,7 @@ namespace UnityEngine {
     public Vector3 TransformPoint(Vector3 v) { return v; } public Vector3 InverseTransformPoint(Vector3 v) { return v; } public Matrix4x4 localToWorldMatrix { get { return new Matrix4x4(); } } }
   public class GameObject : Object { public Transform transform = new Transform(); public bool activeSelf = true; public int layer; public void SetActive(bool v) { activeSelf = v; } public GameObject(string n) {} public T AddComponent<T>() where T : Component, new() { return new T(); } public T GetComponent<T>() where T : Component { return null; } }
   public class Camera : Behaviour { public static Camera main; }
-  public class Shader : Object { public static Shader Find(string n) { return null; } }
+  public class Shader : Object { public static Shader Find(string n) { return null; } public static int PropertyToID(string n) { return 0; } public static void SetGlobalVector(int id, Vector4 v) {} }
   public class Material : Object { public Material(Shader s) {} public bool enableInstancing; public void SetFloat(string n, float v) {} public void SetVector(string n, Vector3 v) {} }
   public class Mesh : Object { public Rendering.IndexFormat indexFormat; public Vector3[] vertices; public Color32[] colors32; public int subMeshCount;
     public void SetTriangles(List<int> t, int s, bool b) {} public void SetTriangles(List<int> t, int s) {} public void SetVertices(List<Vector3> v) {} public void SetColors(List<Color32> c) {}
@@ -23,7 +23,7 @@ namespace UnityEngine {
   public struct Vector3 { public float x, y, z; public Vector3(float a, float b, float c) { x = a; y = b; z = c; }
     public static Vector3 operator +(Vector3 a, Vector3 b) { return new Vector3(a.x + b.x, a.y + b.y, a.z + b.z); } public static Vector3 operator -(Vector3 a, Vector3 b) { return new Vector3(a.x - b.x, a.y - b.y, a.z - b.z); }
     public static Vector3 operator *(Vector3 a, float k) { return new Vector3(a.x * k, a.y * k, a.z * k); } public static Vector3 operator -(Vector3 a) { return new Vector3(-a.x, -a.y, -a.z); } }
-  public struct Vector4 { public float x, y, z, w; }
+  public struct Vector4 { public float x, y, z, w; public Vector4(float a, float b, float c, float d) { x = a; y = b; z = c; w = d; } }
   public struct Color32 { public byte r, g, b, a; public Color32(byte r, byte g, byte b, byte a) { this.r = r; this.g = g; this.b = b; this.a = a; } }
   public struct Quaternion { public static Quaternion Euler(float x, float y, float z) { return new Quaternion(); } }
   public struct Matrix4x4 { public static Matrix4x4 TRS(Vector3 p, Quaternion q, Vector3 s) { return new Matrix4x4(); } public static Matrix4x4 operator *(Matrix4x4 a, Matrix4x4 b) { return a; } }

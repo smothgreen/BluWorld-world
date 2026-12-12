@@ -56,6 +56,8 @@ namespace BluWorld.World
         readonly List<double[]> excludeLL = new List<double[]>();
         [Header("Look")]
         public Material groundMat, wallMat, roofMat, roadMat, waterMat, treeMat;
+        [Tooltip("Overview (z12) building masses. They are clipped away wherever street tiles are loaded, so the coarse squares never stand on top of the real streets and houses.")]
+        public Material massMat;
         public bool drawTrees = true;
         [Tooltip("Blender house kit (blender/house_kit.py -> house-kit.bwk, renamed house-kit.bytes). Empty = Resources/house-kit, else generic houses.")]
         public TextAsset houseKit;
@@ -129,6 +131,8 @@ namespace BluWorld.World
             if (roofMat == null) roofMat = new Material(sh);
             if (roadMat == null) roadMat = new Material(sh);
             if (waterMat == null) { waterMat = new Material(sh); waterMat.SetFloat("_Gloss", 0.8f); }
+            if (massMat == null) { massMat = new Material(sh); }
+            massMat.SetFloat("_StreetClip", 1f);
             if (treeMat == null) { treeMat = new Material(sh); treeMat.enableInstancing = true; }
             treeMesh = BuildTreeMesh();
             try
@@ -236,6 +240,7 @@ namespace BluWorld.World
                 if (e.z == 16) s++; else if (e.z == 12) o++; else r++;
             }
             LoadedStreet = s; LoadedOverview = o; LoadedRegional = r;
+            UpdateStreetClip(street);
             // kit detail: modelled windows near the camera, flat ones beyond (per ~110 m chunk, so the swap happens off-screen-small)
             var cam = Camera.main != null ? transform.InverseTransformPoint(Camera.main.transform.position) : TargetLocal;
             if (street)
@@ -265,6 +270,24 @@ namespace BluWorld.World
                 else foreach (var e in live.Values)
                     if (e.z == 16 && e.trees != null) foreach (var batch in e.trees) Graphics.DrawMeshInstanced(treeMesh, 0, treeMat, batch, batch.Length, null, ShadowCastingMode.Off, false, gameObject.layer);
             }
+        }
+
+        // World-space rectangle covered by loaded street tiles (built or confirmed empty). Overview masses (z12 mass boxes) are
+        // clipped inside it by the shader, so a coarse 40 m square never stands over real houses and streets (Dec 12 phone shot).
+        static readonly int StreetRectId = Shader.PropertyToID("_BwStreetRect");
+        void UpdateStreetClip(bool street)
+        {
+            float x0 = float.MaxValue, z0 = float.MaxValue, x1 = float.MinValue, z1 = float.MinValue; bool any = false;
+            if (street)
+                foreach (var e in live.Values)
+                {
+                    if (e.z != 16 || e.pending) continue;
+                    double lonW, latN, lonE, latS; BwTile.TileBounds(e.x, e.y, 16, out lonW, out latS, out lonE, out latN);
+                    double ea, na, eb, nb; world.ToEN(lonW, latS, out ea, out na); world.ToEN(lonE, latN, out eb, out nb);
+                    var a = transform.TransformPoint(new Vector3((float)ea, 0, (float)na)); var b = transform.TransformPoint(new Vector3((float)eb, 0, (float)nb));
+                    x0 = Math.Min(x0, Math.Min(a.x, b.x)); x1 = Math.Max(x1, Math.Max(a.x, b.x)); z0 = Math.Min(z0, Math.Min(a.z, b.z)); z1 = Math.Max(z1, Math.Max(a.z, b.z)); any = true;
+                }
+            Shader.SetGlobalVector(StreetRectId, any ? new Vector4(x0, z0, x1, z1) : new Vector4(1, 1, -1, -1));   // empty rect = nothing clipped
         }
 
         void Want(int z, double lon, double lat, int r, List<KeyValuePair<long, double>> want, HashSet<long> set, int rank)
@@ -390,7 +413,7 @@ namespace BluWorld.World
             mesh.SetIndexBufferParams(p.ICount, p.Wide ? IndexFormat.UInt32 : IndexFormat.UInt16);
             if (p.Wide) mesh.SetIndexBufferData(p.I32, 0, 0, p.ICount, Quiet); else mesh.SetIndexBufferData(p.I16, 0, 0, p.ICount, Quiet);
             var bounds = new Bounds(new Vector3((p.MinX + p.MaxX) / 2, (p.MinY + p.MaxY) / 2, (p.MinZ + p.MaxZ) / 2), new Vector3(p.MaxX - p.MinX, p.MaxY - p.MinY, p.MaxZ - p.MinZ));
-            int n = p.SubStart.Length; mesh.subMeshCount = n; var all = new[] { groundMat, wallMat, roofMat, roadMat, waterMat }; mats = new Material[n];
+            int n = p.SubStart.Length; mesh.subMeshCount = n; var all = new[] { groundMat, wallMat, roofMat, roadMat, waterMat, massMat }; mats = new Material[n];
             for (int i = 0; i < n; i++) { mesh.SetSubMesh(i, new SubMeshDescriptor(p.SubStart[i], p.SubCount[i]) { bounds = bounds, firstVertex = 0, vertexCount = p.VCount }, Quiet); mats[i] = all[p.SubSlot[i]]; }
             mesh.bounds = bounds;
             mesh.UploadMeshData(true);
