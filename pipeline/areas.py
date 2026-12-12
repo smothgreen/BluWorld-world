@@ -1,0 +1,137 @@
+"""Crafted-vs-generic tracker for areas (registry/areas/<slug>.json) on top of the per-building landmark records.
+python3 -I areas.py geo      -> resolves area geometry (Overture land_use ids, bboxes, buffered lines) into registry/areas/geo.geojson
+python3 -I areas.py status   -> registry/AREAS.md: per area, status, layer states, building counts by fidelity tier
+python3 -I areas.py map <png> [region bbox]  -> coverage map: every building coloured by tier, areas outlined by status
+Buildings come from the live tile host (z16 street tiles in the z12 bundles), so the map shows what the app actually streams.
+Tier per building = max(tier baked into the tile, landmark record tier for that GERS id)."""
+import glob, json, math, os, sys
+import numpy as np
+HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.join(HERE, '..')
+sys.path.insert(0, HERE); sys.path.insert(0, os.path.join(ROOT, 'test'))
+AREAS = os.path.join(ROOT, 'registry', 'areas'); GEO = os.path.join(AREAS, 'geo.geojson')
+TIER_COL = {0: (190, 190, 190), 1: (170, 170, 170), 2: (140, 150, 160), 3: (70, 130, 210), 4: (240, 150, 40), 5: (230, 40, 90)}
+STATUS_COL = {'generic': (120, 120, 120), 'in-progress': (240, 170, 0), 'crafted': (40, 120, 230), 'verified': (30, 170, 90), 'exceptional': (150, 60, 220)}
+TIER_NAME = {0: 'not built', 1: 'generic', 2: 'data-accurate', 3: 'kit-dressed', 4: 'hand-tuned', 5: 'hand-crafted hero'}
+# What each tier means in the phone app today (national streamer): tier 3 kit dressing and tier 4-5 models live only in the Mac
+# Madison build until they are folded into the streamer, so the app draws them with the generic rules. Update when that changes.
+TIER_APP = {1: 'generic', 2: 'generic shape, real height', 3: 'kit on Mac build, generic in app', 4: 'hand-tuned on Mac, not in app yet', 5: 'hero model on Mac, not in app yet'}
+
+def areas():
+    return [json.load(open(p)) for p in sorted(glob.glob(os.path.join(AREAS, '*.json')))]
+
+def landmark_tiers():
+    out = {}
+    for p in glob.glob(os.path.join(ROOT, 'registry', 'landmarks', '*.json')):
+        d = json.load(open(p)); out[d['id'].lower().replace('-', '')] = (d['tier'], d['name'], d.get('status'))
+    return out
+
+def mlon(lat): return 111320.0 * math.cos(math.radians(lat))
+
+def geo():
+    from shapely.geometry import box, LineString, mapping
+    from shapely.ops import transform
+    import ov, pyarrow.compute as pc, shapely.wkb as W
+    feats = []
+    for a in areas():
+        g = a['geometry']; buf = g.get('buffer_m', 0)
+        if 'overture' in g:
+            t = ov.read('base', 'land_use', (-89.6, 42.95, -89.2, 43.2), ['id', 'geometry'], pc.field('id') == g['overture'])
+            if t.num_rows == 0: print('missing', a['slug']); continue
+            shp = W.loads(t.column('geometry')[0].as_py())
+        elif 'bbox' in g: shp = box(*g['bbox'])
+        elif 'line' in g: shp = LineString(g['line'])
+        if buf:
+            c = shp.centroid; k = mlon(c.y); s = 111320.0
+            shp = transform(lambda x, y, z=None: ((x - c.x) * k, (y - c.y) * s), shp).buffer(buf)
+            shp = transform(lambda x, y, z=None: (x / k + c.x, y / s + c.y), shp)
+        feats.append({'type': 'Feature', 'properties': {'slug': a['slug']}, 'geometry': mapping(shp)})
+    json.dump({'type': 'FeatureCollection', 'features': feats}, open(GEO, 'w'))
+    print(GEO, len(feats))
+
+def shapes():
+    from shapely.geometry import shape
+    return {f['properties']['slug']: shape(f['geometry']) for f in json.load(open(GEO))['features']}
+
+def buildings(bbox):
+    """(lon, lat, tier, id, ring_lonlat) for every building in bbox, from the live tile host."""
+    from spot import tile, bundle
+    from decode import decode, decode_sidecar
+    lmk = landmark_tiers(); out = []
+    x0, y1 = tile(bbox[0], bbox[1], 12); x1, y0 = tile(bbox[2], bbox[3], 12)
+    for X in range(x0, x1 + 1):
+        for Y in range(y0, y1 + 1):
+            side = {(dx, dy): data for k, dx, dy, data in bundle(X, Y, 'bwib') if k == 3}
+            for k, dx, dy, data in bundle(X, Y):
+                if k != 1: continue
+                t = decode(data, trees=False); lon0, lat0 = t['lon0'], t['lat0']; kx = mlon(lat0)
+                if (dx, dy) in side: decode_sidecar(side[(dx, dy)], t)   # GERS ids live in the sidecar, not the tile
+                for b in t['buildings']:
+                    r = b['rings'][0]; lon = lon0 + r[:, 0] / kx; lat = lat0 + r[:, 1] / 111320.0
+                    bid = str(b['id']).lower().replace('-', ''); tier = max(int(b['tier']), lmk.get(bid, (0,))[0])
+                    out.append((float(lon.mean()), float(lat.mean()), tier, bid, np.stack([lon, lat], 1)))
+    return out
+
+def status():
+    from shapely.geometry import Point
+    from shapely.prepared import prep
+    sh = shapes(); A = areas()
+    allb = shapely_union_bounds(sh.values())
+    B = buildings(allb); lines = []
+    lines.append('# Madison areas: what is crafted and what is generic\n')
+    lines.append('Generated by `pipeline/areas.py status` from registry/areas/*.json, the landmark records and the live tiles. '
+                 'Tiers: 0 not built, 1 generic, 2 data-accurate, 3 kit-dressed, 4 hand-tuned, 5 hand-crafted hero. '
+                 'Area status: generic, in-progress, crafted, verified (checked against Mapillary and on the phone), exceptional.\n')
+    lines.append('In the phone app today, tier 3 kit dressing and tier 4-5 hand models exist only in the Mac Madison build; the app draws every building with the generic rules until they are folded into the streamer.\n')
+    lines.append('| Step | Area | Status | Buildings | Tier 3+ | Tier 4+ | Tier 5 | Layers not generic |')
+    lines.append('| --- | --- | --- | --- | --- | --- | --- | --- |')
+    for a in sorted(A, key=lambda a: (a['phase0_step'], a['name'])):
+        s = sh.get(a['slug']); n = t3 = t4 = t5 = 0
+        if s is not None:
+            p = prep(s)
+            for lon, lat, tier, *_ in B:
+                if p.contains(Point(lon, lat)): n += 1; t3 += tier >= 3; t4 += tier >= 4; t5 += tier >= 5
+        lay = ', '.join(f'{k} ({v["state"]})' for k, v in a['layers'].items() if v['state'] != 'generic') or 'none'
+        lines.append(f"| {a['phase0_step']} | {a['name']} | {a['status']} | {n:,} | {t3:,} | {t4:,} | {t5:,} | {lay} |")
+    open(os.path.join(ROOT, 'registry', 'AREAS.md'), 'w').write('\n'.join(lines) + '\n'); print('\n'.join(lines))
+
+def shapely_union_bounds(geoms):
+    b = np.array([g.bounds for g in geoms]); return (b[:, 0].min(), b[:, 1].min(), b[:, 2].max(), b[:, 3].max())
+
+def draw_map(png, bbox=None, W=2400):
+    from PIL import Image, ImageDraw, ImageFont
+    sh = shapes(); A = {a['slug']: a for a in areas()}
+    bbox = bbox or shapely_union_bounds([sh[k] for k in sh if k not in ('madison-houses',)])
+    lat0 = (bbox[1] + bbox[3]) / 2; kx = mlon(lat0) / 111320.0
+    H = int(W * (bbox[3] - bbox[1]) / ((bbox[2] - bbox[0]) * kx))
+    def px(lon, lat): return ((lon - bbox[0]) / (bbox[2] - bbox[0]) * W, (bbox[3] - lat) / (bbox[3] - bbox[1]) * H)
+    img = Image.new('RGB', (W, H), (246, 244, 238)); d = ImageDraw.Draw(img, 'RGBA')
+    B = buildings(bbox); counts = {}
+    for lon, lat, tier, bid, ring in sorted(B, key=lambda b: b[2]):
+        counts[tier] = counts.get(tier, 0) + 1
+        pts = [px(x, y) for x, y in ring]
+        if len(pts) >= 3: d.polygon(pts, fill=TIER_COL.get(tier, (0, 0, 0)))
+    try: font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 22); small = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 19)
+    except Exception: font = small = ImageFont.load_default()
+    for slug, s in sh.items():
+        if slug == 'madison-houses': continue
+        a = A[slug]; col = STATUS_COL.get(a['status'], (0, 0, 0))
+        for poly in getattr(s, 'geoms', [s]):
+            pts = [px(x, y) for x, y in poly.exterior.coords]; d.line(pts + [pts[0]], fill=col + (255,), width=2 if 'bbox' in a['geometry'] and slug.startswith('isthmus') else 5)
+        c = s.representative_point(); x, y = px(c.x, c.y); label = a['name'].split(' (')[0]
+        if len(label) > 34: label = label[:32] + '…'
+        tw = d.textlength(label, font=small); d.rectangle([x - tw / 2 - 6, y - 13, x + tw / 2 + 6, y + 13], fill=(255, 255, 255, 215)); d.text((x - tw / 2, y - 11), label, fill=col, font=small)
+    # legend
+    lx, ly = 24, 24; rows = [('Buildings by fidelity tier', None)] + [(f'{t} {TIER_NAME[t]}: {counts.get(t, 0):,}  ({TIER_APP[t]})', TIER_COL[t]) for t in range(1, 6)] + \
+        [('Area status', None)] + [(k, v) for k, v in STATUS_COL.items()]
+    d.rectangle([lx - 12, ly - 12, lx + 720, ly + 30 * len(rows) + 8], fill=(255, 255, 255, 230))
+    for i, (t, c) in enumerate(rows):
+        y = ly + 30 * i
+        if c is None: d.text((lx, y), t, fill=(20, 20, 20), font=font)
+        else: d.rectangle([lx, y + 4, lx + 22, y + 22], fill=c); d.text((lx + 34, y + 2), t, fill=(30, 30, 30), font=small)
+    img.save(png); print(png, len(B), 'buildings', counts)
+
+if __name__ == '__main__':
+    cmd = sys.argv[1]
+    if cmd == 'geo': geo()
+    elif cmd == 'status': status()
+    elif cmd == 'map': draw_map(sys.argv[2], tuple(map(float, sys.argv[3:7])) if len(sys.argv) > 6 else None)

@@ -9,3 +9,6 @@ out/
 *.dll
 __pycache__/
 madison-registry.csv
+test/RoofStats.exe
+blender/out/*.blend1
+blender/out/*.glb

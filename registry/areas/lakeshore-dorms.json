@@ -1,0 +1,57 @@
+{
+  "slug": "lakeshore-dorms",
+  "name": "Lakeshore dorms, the Nic and Lakeshore Path",
+  "phase0_step": 2,
+  "region": "madison",
+  "geometry": {
+    "bbox": [
+      -89.4235,
+      43.073,
+      -89.4045,
+      43.0805
+    ]
+  },
+  "status": "in-progress",
+  "layers": {
+    "buildings": {
+      "state": "in-progress",
+      "note": "hand-made models exist on the Mac (see landmark records); not yet in the national streamer",
+      "date": "2026-12-11"
+    },
+    "ground": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "trees": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "water_edges": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "furniture": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "lighting": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "captures": [],
+  "log": [
+    {
+      "date": "2026-12-11",
+      "by": "claude",
+      "what": "area created for Phase 0 (Madison exceptional)"
+    }
+  ],
+  "notes": "Dorms tier 4 on the Mac (Adams, Tripp, Slichter, Cole, Sullivan...). Nic tier 5."
+}

@@ -1,0 +1,57 @@
+{
+  "slug": "isthmus-shores",
+  "name": "Lake Mendota and Monona shorelines on the isthmus",
+  "phase0_step": 5,
+  "region": "madison",
+  "geometry": {
+    "bbox": [
+      -89.4,
+      43.062,
+      -89.35,
+      43.092
+    ]
+  },
+  "status": "generic",
+  "layers": {
+    "buildings": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "ground": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "trees": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "water_edges": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "furniture": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "lighting": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "captures": [],
+  "log": [
+    {
+      "date": "2026-12-11",
+      "by": "claude",
+      "what": "area created for Phase 0 (Madison exceptional)"
+    }
+  ],
+  "notes": "Water edges, piers, boathouses."
+}

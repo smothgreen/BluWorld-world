@@ -1,0 +1,70 @@
+{
+  "slug": "state-street",
+  "name": "State Street",
+  "phase0_step": 4,
+  "region": "madison",
+  "geometry": {
+    "line": [
+      [
+        -89.399,
+        43.075
+      ],
+      [
+        -89.393,
+        43.0745
+      ],
+      [
+        -89.388,
+        43.0742
+      ],
+      [
+        -89.385,
+        43.0745
+      ]
+    ],
+    "buffer_m": 45
+  },
+  "status": "generic",
+  "layers": {
+    "buildings": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "ground": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "trees": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "water_edges": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "furniture": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    },
+    "lighting": {
+      "state": "generic",
+      "note": "",
+      "date": null
+    }
+  },
+  "references": [],
+  "captures": [],
+  "log": [
+    {
+      "date": "2026-12-11",
+      "by": "claude",
+      "what": "area created for Phase 0 (Madison exceptional)"
+    }
+  ],
+  "notes": ""
+}

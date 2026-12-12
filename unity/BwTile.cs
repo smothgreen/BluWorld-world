@@ -208,6 +208,10 @@ namespace BluWorld.World
             double lat0 = Lat(y + 1, n), lat1 = Lat(y, n);
             lon = (lon0 + lon1) / 2; lat = (lat0 + lat1) / 2;
         }
+        public static void TileBounds(int x, int y, int z, out double lonW, out double latS, out double lonE, out double latN)
+        {
+            double n = Math.Pow(2, z); lonW = x / n * 360 - 180; lonE = (x + 1) / n * 360 - 180; latS = Lat(y + 1, n); latN = Lat(y, n);
+        }
         static double Lat(double yy, double n) { return Math.Atan(Math.Sinh(Math.PI * (1 - 2 * yy / n))) * 180 / Math.PI; }
     }
 
