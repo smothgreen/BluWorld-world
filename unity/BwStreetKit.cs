@@ -51,9 +51,9 @@ namespace BluWorld.World
                         {
                             float off = r.Width / 2 + 1.7f; float e = ax + ux * acc - uy * off * side, nn = ay + uy * acc + ux * off * side;
                             if (Math.Abs(e) > t.WidthM / 2 || Math.Abs(nn) > t.HeightM / 2) continue;
-                            if (UnderBuilding(t, e, nn)) continue;
-                            h = h * 1664525u + 1013904223u; uint k = (h >> 16) % 10;
-                            m.TreePos.Add(x.P(e, nn, t.GroundAt(e, nn))); m.TreeScale.Add(0.85f + ((h >> 8) & 255) / 255f * 0.35f);
+                            h = h * 1664525u + 1013904223u; uint k = (h >> 16) % 10; float sc = 0.85f + ((h >> 8) & 255) / 255f * 0.35f;
+                            if (!TreeClear(t, e, nn, sc)) continue;
+                            m.TreePos.Add(x.P(e, nn, t.GroundAt(e, nn))); m.TreeScale.Add(sc);
                             m.TreeKind.Add((byte)(k < 4 ? 1 : k < 7 ? 2 : 0));
                         }
                     }
@@ -77,6 +77,31 @@ namespace BluWorld.World
             return false;
         }
         static float Len(float[] p, int i) { float dx = p[2 * i + 2] - p[2 * i], dy = p[2 * i + 3] - p[2 * i + 1]; return (float)Math.Sqrt(dx * dx + dy * dy); }
+        /// Trees keep clear of buildings: the trunk at least 1.5 m outside every footprint, and the whole canopy (about 3.6 m x scale)
+        /// clear of any building tall enough to reach it, so no canopy pokes through a roof.
+        public static bool TreeClear(BwTile t, float e, float n, float scale)
+        {
+            float crown = 3.6f * scale, canopyBottom = 3.2f * scale;
+            foreach (var b in t.Buildings)
+            {
+                if (b.Rings.Count == 0) continue;
+                float need = 1.5f + (b.Height + b.Base > canopyBottom ? crown : 0f);
+                var r = b.Rings[0]; int c = r.Length / 2; if (c < 3) continue;
+                float x0 = float.MaxValue, y0 = float.MaxValue, x1 = float.MinValue, y1 = float.MinValue;
+                for (int i = 0; i < c; i++) { float px = r[2 * i], py = r[2 * i + 1]; if (px < x0) x0 = px; if (px > x1) x1 = px; if (py < y0) y0 = py; if (py > y1) y1 = py; }
+                if (e < x0 - need || e > x1 + need || n < y0 - need || n > y1 + need) continue;
+                bool inside = false; float best = float.MaxValue;
+                for (int i = 0, j = c - 1; i < c; j = i++)
+                {
+                    float xi = r[2 * i], yi = r[2 * i + 1], xj = r[2 * j], yj = r[2 * j + 1];
+                    if (((yi > n) != (yj > n)) && (e < (xj - xi) * (n - yi) / (yj - yi + 1e-9f) + xi)) inside = !inside;
+                    float dx = xi - xj, dy = yi - yj, L2 = dx * dx + dy * dy; float k = L2 < 1e-6f ? 0 : Math.Max(0, Math.Min(1, ((e - xj) * dx + (n - yj) * dy) / L2));
+                    float qx = xj + dx * k - e, qy = yj + dy * k - n; best = Math.Min(best, qx * qx + qy * qy);
+                }
+                if (inside || best < need * need) return false;
+            }
+            return true;
+        }
         static bool UnderBuilding(BwTile t, float e, float n)
         {
             foreach (var b in t.Buildings)
@@ -134,7 +159,7 @@ namespace BluWorld.World
         {
             int i0 = m.Add(x.P(ax, ay, t.GroundAt(ax, ay) + lift), c), i1 = m.Add(x.P(bx, by, t.GroundAt(bx, by) + lift), c);
             int i2 = m.Add(x.P(cx, cy, t.GroundAt(cx, cy) + lift), c), i3 = m.Add(x.P(dx, dy, t.GroundAt(dx, dy) + lift), c);
-            m.Tri(BwMeshData.Roads, i0, i1, i2); m.Tri(BwMeshData.Roads, i0, i2, i3); m.Tri(BwMeshData.Roads, i0, i2, i1); m.Tri(BwMeshData.Roads, i0, i3, i2);
+            m.QuadToward(BwMeshData.Roads, i0, i1, i2, i3, 0, 1, 0);
         }
     }
 }

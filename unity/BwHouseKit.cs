@@ -86,6 +86,95 @@ namespace BluWorld.World
             return b.Roof <= 3;   // untagged/flat (1), gabled (2), hipped (3); special roofs keep the generic path
         }
 
+        // ---- flat-roof blocks: apartments, shops, offices (the big plain boxes from above) ----
+        static readonly C4[] BrickPal = { new C4(150,82,64), new C4(134,76,62), new C4(166,100,78), new C4(184,156,122), new C4(120,70,60) };
+        static readonly C4[] StonePal = { new C4(196,180,150), new C4(170,166,156), new C4(184,170,146), new C4(142,148,156), new C4(160,132,108) };
+        static readonly C4 RoofTar = new C4(112,112,116), Coping = new C4(214,208,196), Hvac = new C4(176,178,180);
+        // flat window: light frame + glass that darkens downward (sky reflection on top), unit size 1 x 1, 4 tris
+        static readonly BwKitPiece FlatWin = new BwKitPiece { Name = "blk_win", P = new float[] { -0.5f,0.03f,0, 0.5f,0.03f,0, 0.5f,0.03f,1, -0.5f,0.03f,1, -0.42f,0.05f,0.07f, 0.42f,0.05f,0.07f, 0.42f,0.05f,0.93f, -0.42f,0.05f,0.93f },
+            C = new byte[] { 242,238,228, 242,238,228, 242,238,228, 242,238,228, 60,78,104, 60,78,104, 150,182,216, 150,182,216 },
+            S = new byte[] { 0,0,0,0, 1,1,2,2 }, T = new[] { 0,1,2, 0,2,3, 4,5,6, 4,6,7 } };   // same winding as the exported kit pieces (cross(b-a, c-a) points into the wall in Blender axes)
+
+        /// <summary>Flat-roof blocks the house kit doesn't cover: dressed with brick/stone, a parapet with coping, a darker base,
+        /// storey window rows (modelled near, flat far) and rooftop units, instead of a plain cream box.</summary>
+        public static bool BlockApplies(BwBuilding b, float area)
+        {
+            if (!BwKit.Loaded || b.Tier >= 4 || b.Rings.Count == 0) return false;
+            if (b.Kind == 6 || b.Kind == 7 || b.Kind == 8 || b.Kind == 12) return false;   // garages, sheds, barns, churches keep their own look
+            return area >= 60f && b.Height >= 4.5f;
+        }
+
+        public static void Block(BwTile t, BwMeshKit.Xf x, BwMeshData m, BwBuilding b, float area)
+        {
+            var ring = b.Rings[0]; int n = ring.Length / 2; uint sd = b.Seed;
+            bool resi = b.Kind == 3 || b.Kind == 1;
+            var wall = resi ? BrickPal[(sd >> 3) % (uint)BrickPal.Length] : StonePal[(sd >> 3) % (uint)StonePal.Length];
+            if (resi && (sd & 3) == 0) wall = StonePal[(sd >> 6) % (uint)StonePal.Length];
+            float g = t.HMin + b.Base, top = g + Math.Max(b.Height, 4.5f), par = top + 0.7f;
+            float groundH = resi ? 3.4f : 4.2f; int upper = Math.Max(0, (int)((top - g - groundH - 0.6f) / 3.2f));
+            var paint = new BwKit.Paint(); paint.Slot[BwKit.Trim] = Coping; paint.Slot[BwKit.Wall] = wall; paint.Slot[BwKit.WallDark] = Shade(wall, 0.62f);
+            var paintDark = new BwKit.Paint(); paintDark.Slot[BwKit.Trim] = Shade(wall, 0.7f); paintDark.Slot[BwKit.Wall] = wall;
+            bool ccw = Area(ring) > 0; int budget = 420;   // window cap per building (towers)
+            for (int k = 0; k < b.Rings.Count; k++)
+            {
+                var r = b.Rings[k]; int c = r.Length / 2; bool rc = Area(r) > 0; bool outer = k == 0;
+                for (int i = 0; i < c; i++)
+                {
+                    int j = (i + 1) % c; float ax = r[2 * i], ay = r[2 * i + 1], bx = r[2 * j], by = r[2 * j + 1];
+                    float dx = bx - ax, dy = by - ay, len = (float)Math.Sqrt(dx * dx + dy * dy); if (len < 0.05f) continue;
+                    bool o = outer ? rc : !rc;
+                    float onx = o ? dy / len : -dy / len, ony = o ? -dx / len : dx / len;
+                    float light = 0.84f + 0.16f * (-0.55f * onx - 0.6f * ony);
+                    Wall(m, x, ax, ay, bx, by, g - 0.3f, g + groundH, Shade(wall, light * 0.86f), o);       // darker base storey
+                    Wall(m, x, ax, ay, bx, by, g + groundH, par, Shade(wall, light), o);
+                    Band(m, x, ax, ay, bx, by, onx, ony, g + groundH - 0.05f, g + groundH + 0.25f, Shade(Coping, light * 0.95f));   // sill course over the base
+                    Band(m, x, ax, ay, bx, by, onx, ony, par - 0.32f, par, Shade(Coping, light));                                   // coping / cornice
+                    // inner face of the parapet (own vertices, faces inward) so the roof edge reads from above
+                    float ix = ax - onx * 0.25f, iy = ay - ony * 0.25f, jx = bx - onx * 0.25f, jy = by - ony * 0.25f;
+                    int v0 = m.Add(x.P(ix, iy, top), Shade(wall, 0.8f)), v1 = m.Add(x.P(jx, jy, top), Shade(wall, 0.8f)), v2 = m.Add(x.P(jx, jy, par), Shade(wall, 0.8f)), v3 = m.Add(x.P(ix, iy, par), Shade(wall, 0.8f));
+                    m.QuadToward(BwMeshData.Walls, v0, v1, v2, v3, -onx, 0, -ony);
+                    int w0 = m.Add(x.P(ax, ay, par), Coping), w1 = m.Add(x.P(bx, by, par), Coping), w2 = m.Add(x.P(jx, jy, par), Coping), w3 = m.Add(x.P(ix, iy, par), Coping);
+                    m.QuadToward(BwMeshData.Roofs, w0, w1, w2, w3, 0, 1, 0);
+                    if (!outer || len < 2.6f) continue;
+                    float ux = dx / len, uy = dy / len;
+                    // ground floor: storefront glass on shops/offices, windows on apartments
+                    float pitchG = resi ? 3.1f : 3.4f; int cg = Math.Max(1, (int)((len - 0.8f) / pitchG)); float stG = len / cg;
+                    for (int q = 0; q < cg && budget > 0; q++, budget--)
+                    {
+                        float cc = stG * (q + 0.5f), e = ax + ux * cc, nn = ay + uy * cc;
+                        if (resi) { BwKit.Stamp(m.Near, x, BwKit.Get("win"), e, nn, g + 0.9f, onx, ony, 1, 1, 1, paint, BwMeshData.Walls); BwKit.Stamp(m.Far, x, FlatWin, e, nn, g + 0.9f, onx, ony, 1.1f, 1, 1.5f, paint, BwMeshData.Walls); }
+                        else { var sw = Math.Min(stG - 0.5f, 2.8f); BwKit.Stamp(m.Near, x, FlatWin, e, nn, g + 0.35f, onx, ony, sw, 1, 2.7f, paintDark, BwMeshData.Walls); BwKit.Stamp(m.Far, x, FlatWin, e, nn, g + 0.35f, onx, ony, sw, 1, 2.7f, paintDark, BwMeshData.Walls); }
+                    }
+                    // upper storeys: window rows, modelled for the lowest four near the camera, flat above and far
+                    float pitch = resi ? 3.0f : 2.6f; int cu = Math.Max(1, (int)((len - 0.8f) / pitch)); float st = len / cu;
+                    float ww = resi ? 1.15f : 1.6f, wh = resi ? 1.55f : 1.9f;
+                    for (int f = 0; f < upper && budget > 0; f++)
+                    {
+                        float z0 = g + groundH + 0.85f + f * 3.2f;
+                        for (int q = 0; q < cu && budget > 0; q++, budget--)
+                        {
+                            float cc = st * (q + 0.5f), e = ax + ux * cc, nn = ay + uy * cc;
+                            if (resi && f < 4) BwKit.Stamp(m.Near, x, BwKit.Get("win"), e, nn, z0, onx, ony, 1, 1, 1, paint, BwMeshData.Walls);
+                            else BwKit.Stamp(m.Near, x, FlatWin, e, nn, z0, onx, ony, ww, 1, wh, paint, BwMeshData.Walls);
+                            BwKit.Stamp(m.Far, x, FlatWin, e, nn, z0, onx, ony, ww, 1, wh, paint, BwMeshData.Walls);
+                        }
+                    }
+                }
+            }
+            BwMeshKit.FlatRings(m, x, b.Rings, top, RoofTar, BwMeshData.Roofs);
+            // rooftop units on bigger roofs, inside the main rectangle
+            if (area > 250f && b.Rings.Count == 1)
+            {
+                float cx, cy, ux2, uy2, hl, hs; MainBox(ring, out cx, out cy, out ux2, out uy2, out hl, out hs);
+                int units = area > 900f ? 2 : 1;
+                for (int u = 0; u < units; u++)
+                {
+                    float off = units == 1 ? 0 : (u == 0 ? -0.35f : 0.35f) * hl; if (hl < 3f || hs < 2f) break;
+                    Box(m, x, cx + ux2 * off, cy + uy2 * off, -uy2, ux2, ux2, uy2, -1.3f, 1.3f, -0.9f, 0.9f, top, top + 1.3f, Hvac, BwMeshData.Roofs);
+                }
+            }
+        }
+
         // ---- main entry ----
         public static void House(BwTile t, BwMeshKit.Xf x, BwMeshData m, BwBuilding b, float area)
         {
@@ -164,6 +253,17 @@ namespace BluWorld.World
                 float dOff = kind == Kind.Foursquare ? -wF * 0.18f : off * 0.5f;
                 Door(m, x, fx + ax2 * dOff, fy + ay2 * dOff, fnx, fny, floorZ, paint);
                 Path(t, m, x, pcx, pcy, fnx, fny, kind == Kind.Foursquare ? 2.6f : 2.3f, frontDist);
+            }
+            // foundation shrubs: low rounded bushes either side of the front, just off the wall (instanced, light mesh)
+            {
+                int ns = 2 + (int)((sd >> 25) % 3);
+                for (int k = 0; k < ns; k++)
+                {
+                    float side = (k & 1) == 0 ? 1 : -1, along = side * (wF * 0.5f - 0.7f - (k >> 1) * 1.3f); float out1 = 0.9f;
+                    float se = fx + ax2 * along + fnx * out1, sn = fy + ay2 * along + fny * out1;
+                    if (Math.Abs(along) < 1.6f) continue;   // keep the porch steps clear
+                    m.TreePos.Add(x.P(se, sn, t.GroundAt(se, sn))); m.TreeScale.Add(0.26f + ((sd >> (k * 3)) & 7) * 0.012f); m.TreeKind.Add(4);
+                }
             }
             // dormer on the front roof slope
             if (kind != Kind.Duplex && wF > 7.5f)
@@ -299,7 +399,7 @@ namespace BluWorld.World
             var b = new[] { e + nx * end + ax * hw, n + ny * end + ay * hw, e + nx * end - ax * hw, n + ny * end - ay * hw };
             int i0 = m.Add(x.P(a[0], a[1], t.GroundAt(a[0], a[1]) + lift), PathCol), i1 = m.Add(x.P(a[2], a[3], t.GroundAt(a[2], a[3]) + lift), PathCol);
             int i2 = m.Add(x.P(b[2], b[3], t.GroundAt(b[2], b[3]) + lift), PathCol), i3 = m.Add(x.P(b[0], b[1], t.GroundAt(b[0], b[1]) + lift), PathCol);
-            m.Tri(BwMeshData.Roads, i0, i1, i2); m.Tri(BwMeshData.Roads, i0, i2, i3); m.Tri(BwMeshData.Roads, i0, i2, i1); m.Tri(BwMeshData.Roads, i0, i3, i2);
+            m.QuadToward(BwMeshData.Roads, i0, i1, i2, i3, 0, 1, 0);
         }
 
         // ---- geometry helpers ----
@@ -315,16 +415,18 @@ namespace BluWorld.World
         static void Box(BwMeshData m, BwMeshKit.Xf x, float e, float n, float nx, float ny, float ax, float ay, float a0, float a1, float o0, float o1, float z0, float z1, C4 col, int sub)
         {
             var c = new[] { P(e, n, nx, ny, ax, ay, a0, o0), P(e, n, nx, ny, ax, ay, a1, o0), P(e, n, nx, ny, ax, ay, a1, o1), P(e, n, nx, ny, ax, ay, a0, o1) };
+            float ccx = (c[0][0] + c[2][0]) / 2, ccy = (c[0][1] + c[2][1]) / 2;
             for (int i = 0; i < 4; i++)
             {
                 int j = (i + 1) % 4; float dx = c[j][0] - c[i][0], dy = c[j][1] - c[i][1]; float l = (float)Math.Sqrt(dx * dx + dy * dy) + 1e-6f;
                 float k = 0.84f + 0.16f * (-0.55f * (dy / l) - 0.6f * (-dx / l)); var cc = Shade(col, k);
                 int v0 = m.Add(x.P(c[i][0], c[i][1], z0), cc), v1 = m.Add(x.P(c[j][0], c[j][1], z0), cc), v2 = m.Add(x.P(c[j][0], c[j][1], z1), cc), v3 = m.Add(x.P(c[i][0], c[i][1], z1), cc);
-                m.Tri(sub, v0, v1, v2); m.Tri(sub, v0, v2, v3); m.Tri(sub, v0, v2, v1); m.Tri(sub, v0, v3, v2);
+                float mx = (c[i][0] + c[j][0]) / 2 - ccx, my = (c[i][1] + c[j][1]) / 2 - ccy;   // outward = from the box centre to this side
+                m.QuadToward(sub, v0, v1, v2, v3, mx, 0, my);
             }
             var top = Shade(col, 1.05f);
             int t0 = m.Add(x.P(c[0][0], c[0][1], z1), top), t1 = m.Add(x.P(c[1][0], c[1][1], z1), top), t2 = m.Add(x.P(c[2][0], c[2][1], z1), top), t3 = m.Add(x.P(c[3][0], c[3][1], z1), top);
-            m.Tri(sub, t0, t1, t2); m.Tri(sub, t0, t2, t3); m.Tri(sub, t0, t2, t1); m.Tri(sub, t0, t3, t2);
+            m.QuadToward(sub, t0, t1, t2, t3, 0, 1, 0);
         }
         static void Wall(BwMeshData m, BwMeshKit.Xf x, float ax, float ay, float bx, float by, float z0, float z1, C4 c, bool ccw)
         {
@@ -336,7 +438,7 @@ namespace BluWorld.World
         {
             const float o = 0.03f; ax += nx * o; ay += ny * o; bx += nx * o; by += ny * o;
             int v0 = m.Add(x.P(ax, ay, z0), c), v1 = m.Add(x.P(bx, by, z0), c), v2 = m.Add(x.P(bx, by, z1), c), v3 = m.Add(x.P(ax, ay, z1), c);
-            m.Tri(BwMeshData.Walls, v0, v1, v2); m.Tri(BwMeshData.Walls, v0, v2, v3); m.Tri(BwMeshData.Walls, v0, v2, v1); m.Tri(BwMeshData.Walls, v0, v3, v2);
+            m.QuadToward(BwMeshData.Walls, v0, v1, v2, v3, nx, 0, ny);
         }
         static C4 Shade(C4 c, float k) { return new C4((byte)Math.Min(255, c.r * k), (byte)Math.Min(255, c.g * k), (byte)Math.Min(255, c.b * k)); }
         static float Area(float[] r) { return BwMeshKit.Area(r); }

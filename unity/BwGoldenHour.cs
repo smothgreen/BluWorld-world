@@ -13,12 +13,12 @@ namespace BluWorld.World
         [Range(5, 60)] public float elevation = 24f;          // degrees above the horizon
         [Range(0, 360)] public float bearing = 235f;          // degrees from north, clockwise (235 = south-west)
         public Color sunColor = new Color(1.0f, 0.79f, 0.54f); // ~#FFC98A
-        public float sunIntensity = 1.25f;
+        public float sunIntensity = 1.05f;   // with wall paints capped (BwGpuPack.MaxWallChannel) this keeps light walls off pure white
         [Range(0, 1)] public float shadowStrength = 0.72f;    // leaves room for the cool fill to show in shade
         [Header("Fill (ambient trilight)")]
         public Color skyFill = new Color(0.47f, 0.56f, 0.78f);      // cool blue from above
         public Color horizonFill = new Color(0.62f, 0.55f, 0.58f);  // violet-pink at eye level
-        public Color groundFill = new Color(0.30f, 0.27f, 0.25f);   // warm bounce from below
+        public Color groundFill = new Color(0.36f, 0.32f, 0.29f);   // warm bounce from below
         [Header("Haze")]
         public bool fog = true;
         public Color fogColor = new Color(0.84f, 0.74f, 0.76f);     // ~#D6B7CC horizon

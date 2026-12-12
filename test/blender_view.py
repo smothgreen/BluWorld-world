@@ -57,8 +57,10 @@ def main():
         kind = int(s // 10) - 1 if s >= 10 else 0; sc_ = s - 10 * (kind + 1) if s >= 10 else s
         nm = names.get(kind, 'tree_green')
         if kind == 0 and i % 2: nm = 'tree_green2'
+        if kind == 4: nm = 'tree_far_green'; y -= 0.75 * sc_ / 0.3   # shrub: light mesh sunk into the lawn (as the streamer does)
         dcam = math.hypot(x - eye[0], z - eye[1])   # same LOD bands the streamer uses: near < 70 m, mid < 220 m, far beyond
-        if dcam > 220: nm = {'tree_red': 'tree_far_red', 'tree_gold': 'tree_far_gold'}.get(nm, 'tree_far_green')
+        if kind == 4: pass
+        elif dcam > 220: nm = {'tree_red': 'tree_far_red', 'tree_gold': 'tree_far_gold'}.get(nm, 'tree_far_green')
         elif dcam > 70: nm = {'tree_red': 'tree_mid_red', 'tree_gold': 'tree_mid_gold'}.get(nm, 'tree_mid_green')
         o = bpy.data.objects.new(f't{i}', tree_mesh(nm)); o.location = (x, z, y); o.rotation_euler = (0, 0, (i * 2.399) % 6.283); o.scale = (sc_, sc_, sc_)
         sc.collection.objects.link(o)

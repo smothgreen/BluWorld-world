@@ -61,6 +61,10 @@ namespace BluWorld.World
         public TextAsset houseKit;
         [Tooltip("Within this distance (m) of the camera, kit houses show modelled window depth, trim, columns and rails; beyond it flat quads. Rooflines and porches never change.")]
         public float detailRadius = 160f;
+        [Tooltip("Modelled detail meshes are only kept on the GPU near the camera: created inside detailRadius, freed beyond detailRadius + this (m). The packed data stays in RAM.")]
+        public float detailKeep = 60f;
+        [Tooltip("Main-thread budget per frame for uploading prepared meshes (ms). Buffers are packed on worker threads; this only copies them.")]
+        public float uploadBudgetMs = 3f;
         [Tooltip("Tree LOD bands (m): full canopy, then a lighter canopy, then a single rounded mass. Silhouettes keep their size.")]
         public float treeNear = 70f, treeMid = 220f;
         [Tooltip("Street tiles cast shadows. Off saves a shadow pass on phones (M2 heat).")]
@@ -95,9 +99,20 @@ namespace BluWorld.World
         public float HeightAboveGround { get; private set; }
         public BwTileSource Source { get { return source; } }
 
-        class Entry { public int z, x, y; public GameObject go; public bool pending, empty; public BwTile ground; public Matrix4x4[][] trees; public List<V3> treePos; public List<float> treeScale; public List<byte> treeKind; public List<Chunk> detail; }
-        class Chunk { public GameObject near, far; public Vector3 centre; }
-        class Built { public long key; public int z, x, y, gen; public BwMeshData mesh; public BwTile ground; public string error; public bool retry, empty; }
+        /// TEST ONLY (kit proof builds): popping/memory log hook, (kind, count). Null in normal builds = no cost.
+        public static Action<string, int> TestEvent;
+        /// Bytes of mesh data currently on the GPU for street/overview tiles (shell + detail), and packed detail kept in RAM.
+        public long GpuMeshBytes { get; private set; }
+        public long PackedDetailBytes { get; private set; }
+
+        class Entry { public int z, x, y; public GameObject go; public bool pending, empty; public BwTile ground; public Matrix4x4[][] trees; public List<V3> treePos; public List<float> treeScale; public List<byte> treeKind; public List<Chunk> detail; public long gpuBytes, packBytes;
+            public byte[] raw; public BwFrame frame; public int skip; public float[] grid; public bool nearBusy; }   // kit street tiles: compressed tile kept to rebuild near detail on demand
+        class Chunk { public GameObject near, far; public Vector3 centre; public int index; public bool hasNear; public long nearBytes; }
+        class Built { public long key; public int z, x, y, gen; public BwMeshData mesh; public BwPacked shell; public BwPacked[] farParts; public bool[] hasNear; public Vector3[] centres; public float[] grid; public byte[] raw; public BwFrame frame; public BwTile ground; public string error; public bool retry, empty; }
+        class NearBuilt { public Entry e; public int gen; public int[] idx; public BwPacked[] packs; }
+        readonly Queue<Action> uploads = new Queue<Action>();
+        readonly ConcurrentQueue<NearBuilt> nearDone = new ConcurrentQueue<NearBuilt>();
+        int nearInflight;
 
         static long Key(int z, int x, int y) { return ((long)z << 56) | ((long)x << 28) | (long)y; }
         static int Level(int z) { return z == 16 ? 0 : z == 12 ? 1 : z == 8 ? 2 : 3; }
@@ -172,10 +187,10 @@ namespace BluWorld.World
             }
             var drop = new List<long>();
             foreach (var kv in live) if (!wantSet.Contains(kv.Key) && !kv.Value.pending) drop.Add(kv.Key);
-            foreach (var k in drop) { var e = live[k]; if (e.go != null) { DestroyMeshes(e.go); Destroy(e.go); } live.Remove(k); }
+            foreach (var k in drop) { var e = live[k]; if (e.go != null) { DestroyMeshes(e.go); Destroy(e.go); if (TestEvent != null) TestEvent("unload-z" + e.z, 1); } Forget(e); live.Remove(k); }
 
             var sw = System.Diagnostics.Stopwatch.StartNew(); int commits = 0; Built b;
-            while (commits < maxCommitsPerFrame && done.TryDequeue(out b))
+            while (commits < maxCommitsPerFrame && sw.Elapsed.TotalMilliseconds < uploadBudgetMs && done.TryDequeue(out b))
             {
                 Entry e;
                 if (b.gen != generation || !live.TryGetValue(b.key, out e)) continue;   // unloaded or re-anchored while building
@@ -184,11 +199,29 @@ namespace BluWorld.World
                 retryAt.Remove(b.key);
                 if (b.error != null) { e.empty = true; Debug.LogWarning("[BwWorld] tile " + b.z + "/" + b.x + "/" + b.y + ": " + b.error); continue; }
                 e.ground = b.ground;
-                if (b.empty || b.mesh == null) { e.empty = true; continue; }   // nothing baked there (ocean, outside the US)
-                e.go = Commit(b); e.treePos = b.mesh.TreePos; e.treeScale = b.mesh.TreeScale; e.treeKind = b.mesh.TreeKind; commits++;
+                if (b.empty || b.mesh == null || b.shell == null) { e.empty = true; continue; }   // nothing baked there (ocean, outside the US)
+                e.go = Commit(b, e); e.treePos = b.mesh.TreePos; e.treeScale = b.mesh.TreeScale; e.treeKind = b.mesh.TreeKind; commits++;
                 if (kitTrees == null) e.trees = TreeBatches(e.treePos, e.treeScale);
-                if (b.mesh.Near != null) e.detail = CommitDetail(b, e.go);
+                if (b.centres != null) e.detail = CommitDetail(b, e);
+                if (TestEvent != null) TestEvent("load-z" + b.z, 1);
             }
+            // prepared detail meshes upload a few per frame (time-sliced), never all of a tile at once (M-kit 98 ms load hitch)
+            NearBuilt nb;
+            while (nearDone.TryDequeue(out nb))
+            {
+                var ne = nb.e; ne.nearBusy = false; if (nb.gen != generation || ne.go == null || ne.detail == null || nb.packs == null) continue;
+                for (int q = 0; q < nb.idx.Length; q++)
+                {
+                    var pk = nb.packs[q]; if (pk == null) continue; Chunk ch = null; foreach (var c in ne.detail) if (c.index == nb.idx[q]) ch = c;
+                    if (ch == null || ch.near != null) continue; var cch = ch; var owner = ne; int g2 = nb.gen;
+                    uploads.Enqueue(() =>
+                    {
+                        if (g2 != generation || owner.go == null || owner.detail == null || cch.near != null) return;
+                        cch.near = MakeGo(owner.go, pk, "near", true, out cch.nearBytes); cch.near.SetActive(false); owner.gpuBytes += cch.nearBytes; GpuMeshBytes += cch.nearBytes;
+                    });
+                }
+            }
+            while (uploads.Count > 0 && sw.Elapsed.TotalMilliseconds < uploadBudgetMs) uploads.Dequeue()();
             if (commits > 0) LastCommitMs = (float)sw.Elapsed.TotalMilliseconds;
 
             // show a coarse level only where the finer one isn't covering yet (or from altitude)
@@ -209,12 +242,22 @@ namespace BluWorld.World
                 foreach (var e in live.Values)
                 {
                     if (e.z != 16 || e.detail == null) continue;
+                    bool wantNear = false;
                     foreach (var ch in e.detail)
                     {
-                        float dx = ch.centre.x - cam.x, dz = ch.centre.z - cam.z, dy = cam.y - ch.centre.y; bool near = dx * dx + dz * dz + dy * dy < detailRadius * detailRadius;
-                        if (ch.near != null && ch.near.activeSelf != near) ch.near.SetActive(near);
-                        if (ch.far != null && ch.far.activeSelf == near) ch.far.SetActive(!near);
+                        float dx = ch.centre.x - cam.x, dz = ch.centre.z - cam.z, dy = cam.y - ch.centre.y, d2 = dx * dx + dz * dz + dy * dy; bool near = d2 < detailRadius * detailRadius;
+                        float keep = detailRadius + detailKeep;
+                        // modelled detail lives on the GPU only near the camera: rebuilt on a worker a little before it is needed
+                        float pre = detailRadius + detailKeep * 0.5f;
+                        if (ch.hasNear && ch.near == null && d2 < pre * pre) wantNear = true;
+                        if (!near && ch.near != null && d2 > keep * keep)
+                        { DestroyGo(ch.near); ch.near = null; e.gpuBytes -= ch.nearBytes; GpuMeshBytes -= ch.nearBytes; ch.nearBytes = 0; if (TestEvent != null) TestEvent("near-freed", 1); }
+                        bool showNear = near && ch.near != null;   // until the near mesh exists, the flat detail stays up (no hole)
+                        if (TestEvent != null && ch.near != null && ch.near.activeSelf != showNear) TestEvent(showNear ? "chunk-to-near" : "chunk-to-far", 1);
+                        if (ch.near != null && ch.near.activeSelf != showNear) ch.near.SetActive(showNear);
+                        if (ch.far != null && ch.far.activeSelf == showNear) ch.far.SetActive(!showNear);
                     }
+                    if (wantNear && !e.nearBusy && e.raw != null && nearInflight < 1) RequestNear(e, cam);
                 }
             if (drawTrees && street)
             {
@@ -279,7 +322,7 @@ namespace BluWorld.World
         void Launch(long key, int z, int x, int y)
         {
             inflight++;
-            var w = world; int skip = skipBuildingTierAtOrAbove, gen = generation; var src = source; var ct = cts.Token;
+            var w = world; int skip = skipBuildingTierAtOrAbove, gen = generation; var src = source; var ct = cts.Token; var drops = (float[])levelDrop.Clone();
             var cut = (excludeLL.Count > 0 && (z == 16 || (excludeOverviewLevels && (z == 12 || z == 8)))) ? new List<double[]>(excludeLL) : null;
             Task.Run(async () =>
             {
@@ -295,8 +338,10 @@ namespace BluWorld.World
                         if (skip > 0 && t.Buildings != null) t.Buildings.RemoveAll(bb => bb.Tier >= skip);
                         res.mesh = BwMeshKit.Build(t, w);
                         if (cut != null) { CutExcluded(res.mesh, w, cut); if (res.mesh.TriangleCount == 0 && res.mesh.TreePos.Count == 0) res.empty = true; }
-                        if (z <= 12) res.ground = t;   // keep overview levels for ground-height lookups
-                        else res.ground = new BwTile { Magic = t.Magic, Z = t.Z, X = t.X, Y = t.Y, Lon0 = t.Lon0, Lat0 = t.Lat0, WidthM = t.WidthM, HeightM = t.HeightM, HMin = t.HMin, HmN = t.HmN, Height = t.Height };   // M2: z16 keeps only its height grid (ground for the avatar)
+                        if (!res.empty) PrepareGpu(res, drops[Math.Min(Level(z), drops.Length - 1)], drops[0]);
+                        if (res.centres != null) { res.raw = got.Data; res.frame = w; }   // rebuilt on a worker when the camera comes near
+                        // every level keeps only its height grid (ground lookups); the decoded buildings/roads/water are dropped (memory)
+                        res.ground = new BwTile { Magic = t.Magic, Z = t.Z, X = t.X, Y = t.Y, Lon0 = t.Lon0, Lat0 = t.Lat0, WidthM = t.WidthM, HeightM = t.HeightM, HMin = t.HMin, HmN = t.HmN, Height = t.Height };
                     }
                 }
                 catch (OperationCanceledException) { res.retry = true; res.error = "cancelled"; }
@@ -306,111 +351,160 @@ namespace BluWorld.World
             });
         }
 
-        GameObject Commit(Built b)
+        // Worker thread: pack the shell, and split + pack the kit detail into G x G chunks (about 110 m on a street tile).
+        static void PrepareGpu(Built res, float drop, float detailDrop)
         {
-            var m = b.mesh; var mesh = new Mesh { indexFormat = IndexFormat.UInt32, name = "bw_" + b.z + "_" + b.x + "_" + b.y };
-            var v = new Vector3[m.V.Count]; var c = new Color32[m.C.Count];
-            float drop = -levelDrop[Math.Min(Level(b.z), levelDrop.Length - 1)];
-            for (int i = 0; i < v.Length; i++) { v[i] = new Vector3(m.V[i].x, m.V[i].y + drop, m.V[i].z); c[i] = new Color32(m.C[i].r, m.C[i].g, m.C[i].b, 255); }
-            mesh.vertices = v; mesh.colors32 = c;
-            var mats = new List<Material>(); int sub = 0;
-            var all = new[] { groundMat, wallMat, roofMat, roadMat, waterMat };
-            for (int s = 0; s < BwMeshData.SubCount; s++) if (m.T[s].Count > 0) sub++;
-            mesh.subMeshCount = sub; sub = 0;
-            for (int s = 0; s < BwMeshData.SubCount; s++)
+            var m = res.mesh; res.shell = BwGpuPack.Pack(m, -drop);
+            if (m.Near == null && m.Far == null) return;
+            const int G = 4;
+            float minX = float.MaxValue, maxX = float.MinValue, minZ = float.MaxValue, maxZ = float.MinValue;
+            foreach (var q in m.V) { minX = Math.Min(minX, q.x); maxX = Math.Max(maxX, q.x); minZ = Math.Min(minZ, q.z); maxZ = Math.Max(maxZ, q.z); }
+            if (m.V.Count == 0) return;
+            float cw = Math.Max(1f, (maxX - minX) / G), cd = Math.Max(1f, (maxZ - minZ) / G);
+            var np = BwGpuPack.Split(m.Near, minX, minZ, cw, cd, G); var fp = BwGpuPack.Split(m.Far, minX, minZ, cw, cd, G);
+            res.farParts = new BwPacked[G * G]; res.hasNear = new bool[G * G]; res.centres = new Vector3[G * G]; res.grid = new[] { minX, minZ, cw, cd };
+            for (int i = 0; i < G * G; i++)
             {
-                if (m.T[s].Count == 0) continue;
-                mesh.SetTriangles(m.T[s], sub++, false); mats.Add(all[s]);
+                // near (modelled) detail is NOT kept: at ~1 GB for a 5x5 street area it was the kit's memory cost. It is rebuilt from
+                // the compressed tile for the few chunks near the camera (RequestNear).
+                res.farParts[i] = BwGpuPack.Pack(fp[i], -detailDrop); res.hasNear[i] = np[i] != null;
+                float cy = np[i] != null && np[i].V.Count > 0 ? np[i].V[0].y - detailDrop : res.farParts[i] != null ? res.farParts[i].MinY : 0f;
+                res.centres[i] = new Vector3(minX + cw * (i % G + 0.5f), cy, minZ + cd * (i / G + 0.5f));
             }
-            mesh.RecalculateBounds(); mesh.RecalculateNormals();
+            // the big CPU-side lists are not needed after packing (trees stay)
+            m.V.Clear(); m.C.Clear(); for (int s = 0; s < BwMeshData.SubCount; s++) m.T[s].Clear(); m.Near = null; m.Far = null;
+        }
+
+        static readonly VertexAttributeDescriptor[] Layout = {
+            new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.Float32, 3),
+            new VertexAttributeDescriptor(VertexAttribute.Normal, VertexAttributeFormat.SNorm8, 4),
+            new VertexAttributeDescriptor(VertexAttribute.Color, VertexAttributeFormat.UNorm8, 4) };
+        const MeshUpdateFlags Quiet = MeshUpdateFlags.DontValidateIndices | MeshUpdateFlags.DontRecalculateBounds | MeshUpdateFlags.DontNotifyMeshUsers | MeshUpdateFlags.DontResetBoneBounds;
+
+        // Main thread: copy prepared buffers into a GPU-only mesh (no CPU copy kept: MarkNoLongerReadable).
+        Mesh Upload(BwPacked p, string name, out Material[] mats)
+        {
+            var mesh = new Mesh { name = name, indexFormat = p.Wide ? IndexFormat.UInt32 : IndexFormat.UInt16 };
+            mesh.SetVertexBufferParams(p.VCount, Layout);
+            mesh.SetVertexBufferData(p.V, 0, 0, p.VCount, 0, Quiet);
+            mesh.SetIndexBufferParams(p.ICount, p.Wide ? IndexFormat.UInt32 : IndexFormat.UInt16);
+            if (p.Wide) mesh.SetIndexBufferData(p.I32, 0, 0, p.ICount, Quiet); else mesh.SetIndexBufferData(p.I16, 0, 0, p.ICount, Quiet);
+            var bounds = new Bounds(new Vector3((p.MinX + p.MaxX) / 2, (p.MinY + p.MaxY) / 2, (p.MinZ + p.MaxZ) / 2), new Vector3(p.MaxX - p.MinX, p.MaxY - p.MinY, p.MaxZ - p.MinZ));
+            int n = p.SubStart.Length; mesh.subMeshCount = n; var all = new[] { groundMat, wallMat, roofMat, roadMat, waterMat }; mats = new Material[n];
+            for (int i = 0; i < n; i++) { mesh.SetSubMesh(i, new SubMeshDescriptor(p.SubStart[i], p.SubCount[i]) { bounds = bounds, firstVertex = 0, vertexCount = p.VCount }, Quiet); mats[i] = all[p.SubSlot[i]]; }
+            mesh.bounds = bounds;
+            mesh.UploadMeshData(true);
+            return mesh;
+        }
+
+        GameObject Commit(Built b, Entry e)
+        {
+            Material[] mats; var mesh = Upload(b.shell, "bw_" + b.z + "_" + b.x + "_" + b.y, out mats);
             var go = new GameObject(mesh.name) { layer = gameObject.layer }; go.transform.SetParent(transform, false);   // M1 fix: tiles take the streamer's layer (host cameras cull by layer)
             go.AddComponent<MeshFilter>().sharedMesh = mesh;
-            var mr = go.AddComponent<MeshRenderer>(); mr.sharedMaterials = mats.ToArray();
+            var mr = go.AddComponent<MeshRenderer>(); mr.sharedMaterials = mats;
             mr.shadowCastingMode = b.z == 16 && streetShadows ? ShadowCastingMode.On : ShadowCastingMode.Off;
+            e.gpuBytes = b.shell.Bytes; GpuMeshBytes += e.gpuBytes;
+            b.shell = null;
             return go;
         }
+
+        void Forget(Entry e) { GpuMeshBytes -= e.gpuBytes; PackedDetailBytes -= e.packBytes; e.gpuBytes = 0; e.packBytes = 0; e.detail = null; }
 
         static void DestroyMeshes(GameObject go)
         {
             var mf = go.GetComponent<MeshFilter>(); if (mf != null && mf.sharedMesh != null) Destroy(mf.sharedMesh);
             foreach (Transform ch in go.transform) { var cf = ch.GetComponent<MeshFilter>(); if (cf != null && cf.sharedMesh != null) Destroy(cf.sharedMesh); }
         }
+        static void DestroyGo(GameObject go) { var mf = go.GetComponent<MeshFilter>(); if (mf != null && mf.sharedMesh != null) Destroy(mf.sharedMesh); Destroy(go); }
 
         // ---------------- kit detail chunks ----------------
-        // Split the Near/Far detail meshes into 4x4 chunks per street tile (about 110 m) so each swaps on its own distance.
-        List<Chunk> CommitDetail(Built b, GameObject parent)
+        // Far (flat window/door quads) chunks upload over the next frames; near (modelled) chunks stay packed in RAM and only get a
+        // GPU mesh while the camera is within detailRadius (see Update). Rooflines and porches live in the shell, so nothing pops.
+        List<Chunk> CommitDetail(Built b, Entry e)
         {
-            var m = b.mesh; const int G = 4; var chunks = new List<Chunk>();
-            float minX = float.MaxValue, maxX = float.MinValue, minZ = float.MaxValue, maxZ = float.MinValue;
-            foreach (var q in m.V) { minX = Math.Min(minX, q.x); maxX = Math.Max(maxX, q.x); minZ = Math.Min(minZ, q.z); maxZ = Math.Max(maxZ, q.z); }
-            float cw = Math.Max(1f, (maxX - minX) / G), cd = Math.Max(1f, (maxZ - minZ) / G);
-            var nearParts = Split(m.Near, minX, minZ, cw, cd, G); var farParts = Split(m.Far, minX, minZ, cw, cd, G);
-            float drop = -levelDrop[0];
-            for (int i = 0; i < G * G; i++)
+            var chunks = new List<Chunk>(); var parent = e.go; int gen = generation;
+            e.raw = b.raw; e.frame = b.frame; e.grid = b.grid; e.skip = skipBuildingTierAtOrAbove;
+            if (e.raw != null) { e.packBytes = e.raw.Length; PackedDetailBytes += e.packBytes; }
+            for (int i = 0; i < b.centres.Length; i++)
             {
-                if (nearParts[i] == null && farParts[i] == null) continue;
-                var ch = new Chunk { centre = new Vector3(minX + cw * (i % G + 0.5f), 0, minZ + cd * (i / G + 0.5f)) };
-                if (nearParts[i] != null) { ch.near = MakeGo(parent, nearParts[i], "near" + i, drop, true); ch.centre.y = nearParts[i].V[0].y; ch.near.SetActive(false); }
-                if (farParts[i] != null) { ch.far = MakeGo(parent, farParts[i], "far" + i, drop, false); if (ch.near == null) ch.centre.y = farParts[i].V[0].y; }
-                chunks.Add(ch);
+                var fp = b.farParts[i]; if (!b.hasNear[i] && fp == null) continue;
+                var ch = new Chunk { centre = b.centres[i], index = i, hasNear = b.hasNear[i] }; chunks.Add(ch);
+                if (fp != null)
+                {
+                    var cap = fp; var owner = e;
+                    uploads.Enqueue(() =>
+                    {
+                        if (gen != generation || owner.go == null || owner.detail == null) return;   // unloaded or re-anchored meanwhile
+                        long by; ch.far = MakeGo(owner.go, cap, "far", false, out by); owner.gpuBytes += by; GpuMeshBytes += by;
+                        if (ch.near != null && ch.near.activeSelf) ch.far.SetActive(false);
+                    });
+                }
             }
             return chunks;
         }
-        static BwMeshData[] Split(BwMeshData d, float minX, float minZ, float cw, float cd, int G)
+        // Rebuild one street tile's kit detail on a worker (same frame and grid it was first built in) and pack only the chunks
+        // the camera is about to reach. One tile at a time, so it never competes with loading.
+        void RequestNear(Entry e, Vector3 cam)
         {
-            var parts = new BwMeshData[G * G]; var maps = new Dictionary<int, int>[G * G]; if (d == null) return parts;
-            for (int s = 0; s < BwMeshData.SubCount; s++)
+            var idx = new List<int>(); float pre = detailRadius + detailKeep * 0.5f;
+            foreach (var ch in e.detail)
             {
-                var T = d.T[s];
-                for (int i = 0; i < T.Count; i += 3)
-                {
-                    var a = d.V[T[i]]; int cx = Math.Max(0, Math.Min(G - 1, (int)((a.x - minX) / cw))), cz = Math.Max(0, Math.Min(G - 1, (int)((a.z - minZ) / cd))); int k = cz * G + cx;
-                    if (parts[k] == null) { parts[k] = new BwMeshData(); maps[k] = new Dictionary<int, int>(); }
-                    var p = parts[k]; var mp = maps[k];
-                    for (int j = 0; j < 3; j++) { int vi = T[i + j], ni; if (!mp.TryGetValue(vi, out ni)) { ni = p.Add(d.V[vi], d.C[vi]); mp[vi] = ni; } p.T[s].Add(ni); }
-                }
+                if (!ch.hasNear || ch.near != null) continue;
+                float dx = ch.centre.x - cam.x, dz = ch.centre.z - cam.z, dy = cam.y - ch.centre.y;
+                if (dx * dx + dz * dz + dy * dy < pre * pre) idx.Add(ch.index);
             }
-            return parts;
+            if (idx.Count == 0) return;
+            e.nearBusy = true; nearInflight++; var raw = e.raw; var fr = e.frame; var grid = e.grid; int skip = e.skip, gen = generation; float dd = levelDrop[0]; var ia = idx.ToArray();
+            Task.Run(() =>
+            {
+                var res = new NearBuilt { e = e, gen = gen, idx = ia };
+                try
+                {
+                    var t = BwTile.Decode(raw); if (skip > 0 && t.Buildings != null) t.Buildings.RemoveAll(bb => bb.Tier >= skip);
+                    var m = BwMeshKit.Build(t, fr); var parts = BwGpuPack.Split(m.Near, grid[0], grid[1], grid[2], grid[3], 4);
+                    res.packs = new BwPacked[ia.Length]; for (int q = 0; q < ia.Length; q++) res.packs[q] = BwGpuPack.Pack(parts[ia[q]], -dd);
+                }
+                catch (Exception ex) { Debug.LogWarning("[BwWorld] near detail: " + ex.Message); }
+                nearDone.Enqueue(res); Interlocked.Decrement(ref nearInflight);
+            });
         }
-        GameObject MakeGo(GameObject parent, BwMeshData m, string name, float drop, bool shadows)
+
+        GameObject MakeGo(GameObject parent, BwPacked p, string name, bool shadows, out long bytes)
         {
-            var mesh = new Mesh { indexFormat = IndexFormat.UInt32, name = name };
-            var v = new Vector3[m.V.Count]; var c = new Color32[m.C.Count];
-            for (int i = 0; i < v.Length; i++) { v[i] = new Vector3(m.V[i].x, m.V[i].y + drop, m.V[i].z); c[i] = new Color32(m.C[i].r, m.C[i].g, m.C[i].b, 255); }
-            mesh.vertices = v; mesh.colors32 = c; var all = new[] { groundMat, wallMat, roofMat, roadMat, waterMat }; var mats = new List<Material>(); int sub = 0;
-            for (int s = 0; s < BwMeshData.SubCount; s++) if (m.T[s].Count > 0) sub++;
-            mesh.subMeshCount = sub; sub = 0;
-            for (int s = 0; s < BwMeshData.SubCount; s++) { if (m.T[s].Count == 0) continue; mesh.SetTriangles(m.T[s], sub++, false); mats.Add(all[s]); }
-            mesh.RecalculateBounds(); mesh.RecalculateNormals();
+            Material[] mats; var mesh = Upload(p, name, out mats); bytes = p.Bytes;
             var go = new GameObject(name) { layer = gameObject.layer }; go.transform.SetParent(parent.transform, false);
-            go.AddComponent<MeshFilter>().sharedMesh = mesh; var mr = go.AddComponent<MeshRenderer>(); mr.sharedMaterials = mats.ToArray();
+            go.AddComponent<MeshFilter>().sharedMesh = mesh; var mr = go.AddComponent<MeshRenderer>(); mr.sharedMaterials = mats;
             mr.shadowCastingMode = shadows && streetShadows ? ShadowCastingMode.On : ShadowCastingMode.Off;
             return go;
         }
 
         // ---------------- kit trees: 3 colours x 3 LODs, instanced, re-bucketed a few times a second ----------------
-        Mesh[,] kitTrees; float nextTreeSort; readonly List<Matrix4x4>[,] treeLists = new List<Matrix4x4>[4, 3];
-        static readonly string[,] TreeNames = { { "tree_green", "tree_mid_green", "tree_far_green" }, { "tree_red", "tree_mid_red", "tree_far_red" }, { "tree_gold", "tree_mid_gold", "tree_far_gold" }, { "tree_green2", "tree_mid_green", "tree_far_green" } };
+        Mesh[,] kitTrees; float nextTreeSort; readonly List<Matrix4x4>[,] treeLists = new List<Matrix4x4>[5, 3];
+        static readonly string[,] TreeNames = { { "tree_green", "tree_mid_green", "tree_far_green" }, { "tree_red", "tree_mid_red", "tree_far_red" }, { "tree_gold", "tree_mid_gold", "tree_far_gold" }, { "tree_green2", "tree_mid_green", "tree_far_green" }, { "tree_far_green", "tree_far_green", "tree_far_green" } };   // kind 4 = shrub (always the light mesh, sunk into the lawn)
+        static readonly Color32 Bark = new Color32(124, 98, 78, 255);   // warm grey-brown: the kit's darker bark read as pure black in shade
         void BuildKitTrees()
         {
-            var meshes = new Mesh[4, 3];
-            for (int k = 0; k < 4; k++)
+            var meshes = new Mesh[5, 3];
+            for (int k = 0; k < 5; k++)
                 for (int l = 0; l < 3; l++)
                 {
                     var p = BwKit.Get(TreeNames[k, l]); if (p == null) return;
                     var v = new List<Vector3>(); var c = new List<Color32>(); var t = new List<int>(p.T);
-                    for (int i = 0; i < p.S.Length; i++) { v.Add(new Vector3(p.P[3 * i], p.P[3 * i + 2], p.P[3 * i + 1])); c.Add(new Color32(p.C[3 * i], p.C[3 * i + 1], p.C[3 * i + 2], 255)); }   // Blender z-up -> Unity y-up
+                    for (int i = 0; i < p.S.Length; i++) { v.Add(new Vector3(p.P[3 * i], p.P[3 * i + 2], p.P[3 * i + 1])); c.Add(p.S[i] == BwKit.Bark ? Shade32(Bark, 0.82f + 0.05f * p.P[3 * i + 2]) : new Color32(p.C[3 * i], p.C[3 * i + 1], p.C[3 * i + 2], 255)); }   // Blender z-up -> Unity y-up
                     var m = new Mesh { name = TreeNames[k, l] }; m.SetVertices(v); m.SetColors(c); m.SetTriangles(t, 0); m.RecalculateNormals(); m.RecalculateBounds(); meshes[k, l] = m;
                 }
             kitTrees = meshes;
-            for (int k = 0; k < 4; k++) for (int l = 0; l < 3; l++) treeLists[k, l] = new List<Matrix4x4>();
+            for (int k = 0; k < 5; k++) for (int l = 0; l < 3; l++) treeLists[k, l] = new List<Matrix4x4>();
+        }
+        static Color32 Shade32(Color32 c, float k) { k = Math.Min(k, 1.15f); return new Color32((byte)Math.Min(255, c.r * k), (byte)Math.Min(255, c.g * k), (byte)Math.Min(255, c.b * k), 255);
         }
         void DrawKitTrees(Vector3 cam, float now)
         {
             if (now >= nextTreeSort)
             {
                 nextTreeSort = now + 0.25f; var l2w = transform.localToWorldMatrix;
-                for (int k = 0; k < 4; k++) for (int l = 0; l < 3; l++) treeLists[k, l].Clear();
+                for (int k = 0; k < 5; k++) for (int l = 0; l < 3; l++) treeLists[k, l].Clear();
                 float n2 = treeNear * treeNear, m2 = treeMid * treeMid;
                 foreach (var e in live.Values)
                 {
@@ -419,13 +513,13 @@ namespace BluWorld.World
                     {
                         var p = e.treePos[i]; float dx = p.x - cam.x, dz = p.z - cam.z, dy = p.y - cam.y, d2 = dx * dx + dz * dz + dy * dy;
                         int band = d2 < n2 ? 0 : d2 < m2 ? 1 : 2; int kind = e.treeKind != null && i < e.treeKind.Count ? e.treeKind[i] : 0; if (kind == 0 && (i & 1) == 1) kind = 3;
-                        float s = e.treeScale[i];
-                        treeLists[kind, band].Add(l2w * Matrix4x4.TRS(new Vector3(p.x, p.y, p.z), Quaternion.Euler(0, i * 137.5f % 360, 0), new Vector3(s, s, s)));
+                        float s = e.treeScale[i]; if (kind == 4 && band == 2 && d2 > m2 * 0.5f) continue;   // shrubs vanish where they'd be sub-pixel
+                        treeLists[kind, band].Add(l2w * Matrix4x4.TRS(new Vector3(p.x, kind == 4 ? p.y - 0.75f * s / 0.3f : p.y, p.z), Quaternion.Euler(0, i * 137.5f % 360, 0), new Vector3(s, s, s)));
                     }
                 }
             }
             var buf = new Matrix4x4[1023];
-            for (int k = 0; k < 4; k++)
+            for (int k = 0; k < 5; k++)
                 for (int l = 0; l < 3; l++)
                 {
                     var list = treeLists[k, l];
@@ -495,6 +589,7 @@ namespace BluWorld.World
             foreach (var e in live.Values)
             {
                 if (e.go != null) { var tr = e.go.transform; tr.localPosition = map(tr.localPosition); var ls = tr.localScale; tr.localScale = new Vector3(ls.x * sx, ls.y, ls.z * sz); }
+                if (e.detail != null) foreach (var ch in e.detail) ch.centre = map(ch.centre);
                 if (e.treePos != null)
                 {
                     for (int i = 0; i < e.treePos.Count; i++) { var q = map(new Vector3(e.treePos[i].x, e.treePos[i].y, e.treePos[i].z)); e.treePos[i] = new V3(q.x, q.y, q.z); }

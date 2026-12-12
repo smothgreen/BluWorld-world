@@ -24,6 +24,15 @@ namespace BluWorld.World
         public BwMeshData() { for (int i = 0; i < SubCount; i++) T[i] = new List<int>(); }
         public int Add(V3 p, C4 c) { V.Add(p); C.Add(c); return V.Count - 1; }
         public void Tri(int sub, int a, int b, int c) { T[sub].Add(a); T[sub].Add(b); T[sub].Add(c); }
+        /// One-sided quad a-b-c-d whose visible side faces (dx, dy, dz) (Unity frame). Never emit both windings on shared vertices:
+        /// the normals average to zero and the face renders black on device (the black front paths, porch decks and steps).
+        public void QuadToward(int sub, int a, int b, int c, int d, float dx, float dy, float dz)
+        {
+            var A = V[a]; var B = V[b]; var C = V[c];
+            float ux = B.x - A.x, uy = B.y - A.y, uz = B.z - A.z, vx = C.x - A.x, vy = C.y - A.y, vz = C.z - A.z;
+            float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;   // Unity's front-face normal for (a, b, c)
+            if (nx * dx + ny * dy + nz * dz >= 0) { Tri(sub, a, b, c); Tri(sub, a, c, d); } else { Tri(sub, a, c, b); Tri(sub, a, d, c); }
+        }
         public int TriangleCount { get { int n = 0; foreach (var l in T) n += l.Count; return n / 3; } }
     }
 
@@ -80,6 +89,7 @@ namespace BluWorld.World
             foreach (var tr in t.Trees)
             {
                 float s = 0.75f + tr.Size / 255f * 0.6f;
+                if (kit && !BwStreetKit.TreeClear(t, tr.E, tr.N, s)) continue;   // no canopies through roofs
                 m.TreePos.Add(x.P(tr.E, tr.N, t.GroundAt(tr.E, tr.N))); m.TreeScale.Add(s);
                 uint hh = (uint)(tr.E * 73.0f) * 2654435761u ^ (uint)(tr.N * 37.0f) * 40503u; uint k = (hh >> 12) % 10;
                 m.TreeKind.Add((byte)(k < 2 ? 1 : k < 4 ? 2 : 0));   // woods and yards: mostly green, some red and gold
@@ -89,6 +99,15 @@ namespace BluWorld.World
         }
 
         // ---------------- terrain ----------------
+        // Gentle lawn mottling (brighter/darker and a little warmer in patches, ~60-150 m), continuous across tiles because it
+        // runs on tile-index metres. Keeps big lawns from reading as one flat lime sheet from above.
+        static C4 LawnVary(C4 c, float X, float Y)
+        {
+            float f1 = 0.5f * (float)Math.Sin(0.041f * X + 1.3f * Math.Sin(0.027f * Y)) + 0.5f * (float)Math.Sin(0.035f * Y + 1.1f * Math.Sin(0.033f * X));
+            float f2 = (float)Math.Sin(0.071f * X + 0.6f) * (float)Math.Sin(0.063f * Y + 1.9f);
+            float k = 1f + 0.08f * f1; float warm = Math.Max(0, f2) * 12f;
+            return new C4((byte)Math.Min(255, c.r * k + warm), (byte)Math.Min(255, c.g * k + warm * 0.3f), (byte)Math.Min(255, c.b * k * (1f - 0.04f * Math.Max(0, f2))));
+        }
         static void Terrain(BwTile t, Xf x, BwMeshData m, int stride)
         {
             int start = m.V.Count; int N = t.HmN; int n = (N - 1) / stride + 1;   // stride 2 on a 129 grid -> 65x65
@@ -96,7 +115,10 @@ namespace BluWorld.World
                 for (int c = 0; c < n; c++)
                 {
                     float e = (c / (float)(n - 1) - 0.5f) * t.WidthM, nn = (0.5f - r / (float)(n - 1)) * t.HeightM;
-                    m.Add(x.P(e, nn, t.Height[r * stride * N + c * stride]), (BwKit.Loaded ? KitLand : LandColors)[Math.Min(t.LandCoverAt(e, nn), (byte)(LandColors.Length - 1))]);
+                    byte lc = Math.Min(t.LandCoverAt(e, nn), (byte)(LandColors.Length - 1));
+                    var col = (BwKit.Loaded ? KitLand : LandColors)[lc];
+                    if (BwKit.Loaded && (lc == 0 || lc == 4 || lc == 8 || lc == 9 || lc == 10)) col = LawnVary(col, t.X * t.WidthM + e, -t.Y * t.HeightM + nn);
+                    m.Add(x.P(e, nn, t.Height[r * stride * N + c * stride]), col);
                 }
             for (int r = 0; r < n - 1; r++)
                 for (int c = 0; c < n - 1; c++)
@@ -190,17 +212,20 @@ namespace BluWorld.World
         }
         static C4 Shade(C4 c, float k) { return new C4((byte)Math.Min(255, c.r * k), (byte)Math.Min(255, c.g * k), (byte)Math.Min(255, c.b * k)); }
 
+        static bool hippedProbe;
         public static void Building(BwTile t, Xf x, BwMeshData m, BwBuilding b)
         {
             if (b.Rings.Count == 0 || b.Rings[0].Length < 6) return;
+            float area = Math.Abs(Area(b.Rings[0]));
+            // style rules (styles/building-styles.json, restyling without rebuilds) win; then the kit dresses houses and blocks
             var set = BwStyleSet.Current;
             if (set != null)
             {
-                var st = set.Resolve(b, Math.Abs(Area(b.Rings[0])), t.Lon0, t.Lat0);
+                var st = set.Resolve(b, area, t.Lon0, t.Lat0);
                 if (st != null) { StyledBuilding(t, x, m, b, st); return; }
             }
-            float area = Math.Abs(Area(b.Rings[0]));
             if (m.Near != null && BwHouseKit.Applies(b, area)) { BwHouseKit.House(t, x, m, b, area); return; }
+            if (m.Near != null && BwHouseKit.BlockApplies(b, area) && !(b.Rings.Count == 1 && WantsPitch(b, area, out hippedProbe))) { BwHouseKit.Block(t, x, m, b, area); return; }
             float g = t.HMin + b.Base; float top = g + Math.Max(b.Height, 2.5f); float bottom = g + b.MinHeight - (b.MinHeight > 0 ? 0 : 0.5f);
             var wall = WallColor(b);
             List<float[]> rects = null; bool hipped = false; float roofH = 0;
@@ -247,6 +272,7 @@ namespace BluWorld.World
             PitchedRoof(m, x, new[] { cx, cy, rx, ry, halfAlong, halfAcross }, eave, roofH, roof, wall, hipped || halfAlong < halfAcross * 1.1f, fascia);
         }
         public static void FlatRing(BwMeshData m, Xf x, float[] ring, float h, C4 col, int sub) { Flat(m, x, new List<float[]> { ring }, h, col, sub); }
+        public static void FlatRings(BwMeshData m, Xf x, List<float[]> rings, float h, C4 col, int sub) { Flat(m, x, rings, h, col, sub); }
 
         static readonly C4[] Glass = { new C4(46,54,66), new C4(58,64,74), new C4(40,48,58), new C4(66,72,80) };
         // Windows on pitched-roof buildings: one row per ~2.9 m storey, evenly spaced on walls long enough, as thin quads just
